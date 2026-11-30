@@ -29,7 +29,7 @@
     right toolchain automatically.
 
 .PARAMETER Version
-    Value injected into cmd.CLIVersion (default: 3.0.0, the version the Makefile and
+    Value injected into cmd.CLIVersion (default: 3.1.0, the version the Makefile and
     cmd.CLIVersion already declare).
 
 .PARAMETER Output
@@ -43,7 +43,7 @@
     .\scripts\build-windows.ps1 -Version 1.2.3 -RunTests
 #>
 param(
-    [string]$Version = "3.0.0",
+    [string]$Version = "3.1.0",
     [string]$Output = "bin\rmqctl.exe",
     [switch]$RunTests
 )
