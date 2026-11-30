@@ -28,7 +28,7 @@ export const AboutTab = () => {
   return (
     <div style={{ maxWidth: 800 }}>
       <Descriptions column={1} bordered size="small">
-        <Descriptions.Item label={t('settings.aboutVersion')}>3.0.0</Descriptions.Item>
+        <Descriptions.Item label={t('settings.aboutVersion')}>3.1.0</Descriptions.Item>
         <Descriptions.Item label={t('settings.aboutBuildCommit')}>
           {__BUILD_COMMIT__}
         </Descriptions.Item>

@@ -15,7 +15,7 @@
 
 .DEFAULT_GOAL := build
 GO ?= go
-VERSION ?= 3.0.0
+VERSION ?= 3.1.0
 GIT_COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 BUILD_DIR ?= $(CURDIR)/bin

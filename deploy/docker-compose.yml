@@ -53,8 +53,10 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       STUDIO_AUTH_LOGIN_REQUIRED: ${STUDIO_AUTH_LOGIN_REQUIRED:-true}
-      STUDIO_AUTH_ADMIN_USERNAME: ${STUDIO_AUTH_ADMIN_USERNAME:-}
-      STUDIO_AUTH_ADMIN_PASSWORD: ${STUDIO_AUTH_ADMIN_PASSWORD:-}
+      # Legacy-dashboard parity: out of the box the bootstrap seed is admin/admin;
+      # rotate it on the user-management page after first login.
+      STUDIO_AUTH_ADMIN_USERNAME: ${STUDIO_AUTH_ADMIN_USERNAME:-admin}
+      STUDIO_AUTH_ADMIN_PASSWORD: ${STUDIO_AUTH_ADMIN_PASSWORD:-admin}
       # Must be forwarded explicitly: compose only passes through names it declares, so setting this
       # in .env alone does nothing. An HTTP-only deployment needs `false` — with login required, a
       # Secure cookie is never stored by the browser, so login appears to succeed and every later
