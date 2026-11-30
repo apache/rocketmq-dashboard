@@ -26,7 +26,7 @@ import {
   MegaphoneSimple,
   Database,
 } from '@phosphor-icons/react';
-import { getLlmConfig, type LlmConfig } from '../../api/llm';
+import { getLlmConfig, getLlmModels, type LlmConfig } from '../../api/llm';
 import { useEngineStore } from '../../stores/engineStore';
 import { useDataModeStore } from '../../stores/dataModeStore';
 import { useLang } from '../../i18n/LangContext';
@@ -59,8 +59,10 @@ interface ModelOption {
 const ROCKETMQ_DOCS_URL = 'https://rocketmq.apache.org/docs/';
 const ROCKETMQ_COMMUNITY_URL = 'https://rocketmq.apache.org/';
 
-// 首页只暴露这些模型（token-plan 网关实际可对话的模型集），qwen3.8-max 为推荐项。
+// Fallback catalog for Mock mode and for a failed/empty /llm/models fetch; the live list comes
+// from the provider gateway, same as the AI page. qwen4-max stays the recommended pick.
 const HOME_MODELS = [
+  'qwen4-max',
   'qwen3.8-max',
   'qwen3.7-max',
   'qwen3.7-plus',
@@ -74,7 +76,7 @@ const HOME_MODELS = [
   'MiniMax-M2.5',
   'glm-5.2',
 ];
-const RECOMMENDED_MODEL = 'qwen3.8-max';
+const RECOMMENDED_MODEL = 'qwen4-max';
 
 /* ═══════════════════════════════════════════════════════
    HomePage Component
@@ -130,11 +132,18 @@ const HomePage = () => {
       setLlmConfig(config);
       setLlmConfigLoadFailed(loadFailed);
 
+      const result = await getLlmModels().catch(() => null);
+      if (cancelled) return;
+      const fetched = (result?.status === 0 ? (result.data ?? []) : [])
+        .map((item) => item.id || item.name || '')
+        .filter(Boolean);
+      const catalog = fetched.length > 0 ? fetched : HOME_MODELS;
+
       const configuredModel = config?.model?.trim() ?? '';
       const values = Array.from(
         new Set([
-          ...HOME_MODELS,
-          ...(configuredModel && !HOME_MODELS.includes(configuredModel) ? [configuredModel] : []),
+          ...catalog,
+          ...(configuredModel && !catalog.includes(configuredModel) ? [configuredModel] : []),
         ]),
       );
 
@@ -144,9 +153,11 @@ const HomePage = () => {
           recommended: value === RECOMMENDED_MODEL,
         })),
       );
-      setSelectedModel((current) =>
-        current && values.includes(current) ? current : RECOMMENDED_MODEL,
-      );
+      setSelectedModel((current) => {
+        if (current && values.includes(current)) return current;
+        if (values.includes(RECOMMENDED_MODEL)) return RECOMMENDED_MODEL;
+        return configuredModel || values[0] || '';
+      });
     };
 
     void loadModels();

@@ -430,6 +430,7 @@ const ClientsPage = () => {
       title: t('common.type'),
       dataIndex: 'type',
       key: 'type',
+      align: 'center' as const,
       width: 100,
       filters: [
         { text: 'Producer', value: 'Producer' },
@@ -458,6 +459,7 @@ const ClientsPage = () => {
       title: t('clients.protocol'),
       dataIndex: 'protocol',
       key: 'protocol',
+      align: 'center' as const,
       width: 110,
       filters: [
         { text: 'gRPC', value: 'gRPC' },
@@ -488,6 +490,7 @@ const ClientsPage = () => {
       title: t('clients.language'),
       dataIndex: 'language',
       key: 'language',
+      align: 'center' as const,
       width: 100,
       filters: [
         ...Object.entries(languageConfig).map(([value, config]) => ({
@@ -508,6 +511,7 @@ const ClientsPage = () => {
       title: t('common.version'),
       dataIndex: 'version',
       key: 'version',
+      align: 'center' as const,
       width: 90,
       render: displayMetadata,
     },
@@ -534,6 +538,7 @@ const ClientsPage = () => {
       title: t('common.status'),
       dataIndex: 'status',
       key: 'status',
+      align: 'center' as const,
       width: 90,
       render: (status: ClientResourceSummary['status']) => (
         <Tag color={healthStatusColor[status]}>{t(healthStatusTextKey[status])}</Tag>
@@ -569,6 +574,7 @@ const ClientsPage = () => {
       title: t('common.type'),
       dataIndex: 'type',
       key: 'resourceType',
+      align: 'center' as const,
       width: 100,
       render: (type: string) => (
         <Text style={{ fontSize: 14 }}>{(typeConfig[type] ?? { label: type }).label}</Text>

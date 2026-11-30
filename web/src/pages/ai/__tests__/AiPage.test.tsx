@@ -581,11 +581,15 @@ describe('AiPage', () => {
       ready: true,
     });
     let resolveModels!: (models: Awaited<ReturnType<typeof getLlmModels>>) => void;
-    vi.mocked(getLlmModels).mockReturnValue(
-      new Promise((resolve) => {
-        resolveModels = resolve;
-      }),
-    );
+    // Home fetches its catalog too: answer the first call so the home list renders,
+    // then hold the AI page's call open until the handoff model must survive it.
+    vi.mocked(getLlmModels)
+      .mockResolvedValueOnce({ status: 0, source: 'provider', data: [{ id: 'qwen4-max' }] })
+      .mockReturnValue(
+        new Promise((resolve) => {
+          resolveModels = resolve;
+        }),
+      );
     vi.mocked(openRunStream).mockResolvedValue(undefined);
     useEngineStore.setState({ engine: 'http' });
     const user = userEvent.setup();
@@ -604,7 +608,7 @@ describe('AiPage', () => {
       </App>,
     );
 
-    await screen.findByText('qwen3.8-max');
+    await screen.findByText('qwen4-max');
     const homeSelector = screen.getByRole('combobox', { name: '模型名称' });
     await user.click(homeSelector);
     // Home appends the configured model after its fixed list; use the real

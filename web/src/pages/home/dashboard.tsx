@@ -239,9 +239,12 @@ const DashboardPage = () => {
       icon: <ThunderboltOutlined style={{ fontSize: 22, color: '#722ed1' }} />,
       color: '#722ed1',
       suffix: '',
-      detail: t('dashboard.millionMessages', {
-        n: (stats.totalMessagesToday / 1_000_000).toFixed(1),
-      }),
+      detail:
+        stats.totalMessagesToday >= 1_000_000
+          ? t('dashboard.millionMessages', { n: (stats.totalMessagesToday / 1_000_000).toFixed(1) })
+          : stats.totalMessagesToday >= 1_000
+            ? t('dashboard.thousandMessages', { n: (stats.totalMessagesToday / 1_000).toFixed(1) })
+            : t('dashboard.exactMessages', { n: stats.totalMessagesToday.toLocaleString() }),
     },
   ];
 
@@ -288,7 +291,7 @@ const DashboardPage = () => {
       dataIndex: 'brokers',
       key: 'brokers',
       width: 90,
-      align: 'center' as const,
+      align: 'right' as const,
       render: renderTopologyCount,
     },
     {
@@ -304,14 +307,14 @@ const DashboardPage = () => {
       dataIndex: 'topics',
       key: 'topics',
       width: 90,
-      align: 'center' as const,
+      align: 'right' as const,
     },
     {
       title: t('dashboard.group'),
       dataIndex: 'groups',
       key: 'groups',
       width: 90,
-      align: 'center' as const,
+      align: 'right' as const,
     },
   ];
 

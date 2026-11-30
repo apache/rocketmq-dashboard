@@ -407,6 +407,27 @@ class OpenAiCompatibleLlmClientTest {
     }
 
     @Test
+    void listModelsShouldDropNonChatModalitiesAndSortNewestFirst() {
+        server.createContext("/v1/models", exchange -> respond(exchange, 200, """
+                {"object":"list","data":[
+                  {"id":"qwen3.6-plus","created":1779173747},
+                  {"id":"qwen-image-2.0","created":1779173747},
+                  {"id":"wan3.0-video","created":1791856789},
+                  {"id":"qwen-audio-3.0-tts-plus","created":1785248243},
+                  {"id":"qwen-audio-3.0-asr-flash","created":1792656638},
+                  {"id":"qwen4-max","created":1794794362},
+                  {"id":"glm-5.2","created":1781664051},
+                  {"id":"kimi-k2.5","created":1779173747}
+                ]}
+                """, "application/json"));
+
+        List<LlmModelItemVO> models = client.listModels(config("openai", "sk-test"));
+
+        assertThat(models).extracting("id")
+                .containsExactly("qwen4-max", "glm-5.2", "qwen3.6-plus", "kimi-k2.5");
+    }
+
+    @Test
     void listModelsShouldRejectMalformedProviderResponse() {
         server.createContext("/v1/models", exchange -> respond(exchange, 200, """
                 {"object":"list","items":[]}

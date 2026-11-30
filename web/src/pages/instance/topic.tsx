@@ -1141,8 +1141,13 @@ const TopicPageContent = ({
       setEditingTopic(null);
       form.resetFields();
     } catch (error) {
-      if (!(error && typeof error === 'object' && 'errorFields' in error)) {
-        message.error(editingTopic ? '更新 Topic 失败，请稍后重试' : '创建 Topic 失败，请稍后重试');
+      // 拦截器已弹过的业务错误不重复弹；mock 等未经拦截器的路径显示具体消息
+      const notified = (error as { notified?: boolean } | null)?.notified;
+      if (!(error && typeof error === 'object' && 'errorFields' in error) && !notified) {
+        const detail = error instanceof Error && error.message ? error.message : '';
+        message.error(
+          detail || (editingTopic ? '更新 Topic 失败，请稍后重试' : '创建 Topic 失败，请稍后重试'),
+        );
       }
     } finally {
       createInFlightRef.current = false;
