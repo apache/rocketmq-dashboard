@@ -21,7 +21,7 @@ package catalog
 var defaultDocument = Document{
 	Version:              "2.0.0",
 	MinimumClientVersion: "2.0.0",
-	Digest:               "3b4db152a6ca5e7dd92de7d4394d434b4b8448d14844198eb2fc2bc235e3d0c5",
+	Digest:               "a271358fe9ec12811181573e005a7bcdc72961ce95b581a7674e0d1046ed272f",
 	Tools: []Tool{
 		{
 			Name:                 "rmq.acl.list",
@@ -250,6 +250,7 @@ var defaultDocument = Document{
 			InputSchema: InputSchema{
 				Fields: []Field{
 					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "clusterId", Flag: "cluster-id", Description: "Optional physical RocketMQ cluster identifier within the Studio Instance.", Kind: StringField, MinLength: 1},
 					{Name: "groupName", Flag: "group-name", Description: "Fuzzy consumer group name filter.", Kind: StringField, MinLength: 1},
 				},
 			},
@@ -679,6 +680,7 @@ var defaultDocument = Document{
 			InputSchema: InputSchema{
 				Fields: []Field{
 					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "clusterId", Flag: "cluster-id", Description: "Optional physical RocketMQ cluster identifier within the Studio Instance.", Kind: StringField, MinLength: 1},
 					{Name: "topicName", Flag: "topic-name", Description: "Fuzzy topic name filter.", Kind: StringField, MinLength: 1},
 					{Name: "type", Flag: "type", Kind: StringField, Enum: []string{"NORMAL", "FIFO", "DELAY", "TRANSACTION", "LITE"}},
 				},

@@ -2698,7 +2698,7 @@ describe('Consumer page', () => {
     await user.click(within(dialog).getByRole('switch', { name: '启用消费' }));
     await user.click(within(dialog).getByRole('button', { name: /保\s*存/ }));
     await user.click(await screen.findByRole('button', { name: '确认修改' }));
-    await screen.findByText('保存消费组配置失败，请稍后重试');
+    await screen.findByText('offline');
     await user.click(within(dialog).getByRole('button', { name: /保\s*存/ }));
     await waitFor(() => expect(confirm).toHaveBeenCalledTimes(2));
     expect(consumerService.updateConsumerGroupSettings).toHaveBeenCalledTimes(1);

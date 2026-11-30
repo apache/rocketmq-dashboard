@@ -689,9 +689,12 @@ const ConsumerPageContent = ({
           : current,
       );
       message.success('消费组配置已保存');
-    } catch {
-      if (requestId === settingsRequestIdRef.current) {
-        message.error('保存消费组配置失败，请稍后重试');
+    } catch (error) {
+      // 拦截器已弹过的业务错误不重复弹；mock 等未经拦截器的路径显示具体消息
+      const notified = (error as { notified?: boolean } | null)?.notified;
+      if (requestId === settingsRequestIdRef.current && !notified) {
+        const detail = error instanceof Error && error.message ? error.message : '';
+        message.error(detail || '保存消费组配置失败，请稍后重试');
       }
     } finally {
       if (requestId === settingsRequestIdRef.current) setSettingsSubmitting(false);

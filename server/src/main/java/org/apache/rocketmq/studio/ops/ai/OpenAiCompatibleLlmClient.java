@@ -40,6 +40,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -53,6 +54,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 @Component
 public class OpenAiCompatibleLlmClient {
@@ -65,7 +67,7 @@ public class OpenAiCompatibleLlmClient {
     private static final String MODELS_PATH = "/models";
     private static final int MAX_RESPONSE_BODY_BYTES = 5 * 1024 * 1024;
     private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofMinutes(2);
-    private static final Set<String> SUPPORTED_PROVIDERS = Set.of("openai", "deepseek", "tongyi", "ollama");
+    private static final Set<String> SUPPORTED_PROVIDERS = Set.of("openai", "deepseek", "tongyi", "ollama", "anthropic");
 
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
@@ -118,7 +120,52 @@ public class OpenAiCompatibleLlmClient {
 
     public List<LlmModelItemVO> listModels(LlmConfigVO config) {
         validateModelListing(config);
-        HttpRequest request = getRequest(config, modelsUri(config));
+        LlmGatewayException last = null;
+        for (HttpRequest request : modelListingRequests(config)) {
+            try {
+                return fetchModels(request);
+            } catch (LlmGatewayException exception) {
+                last = exception;
+            }
+        }
+        throw last;
+    }
+
+    /**
+     * Anthropic-compatible gateways expose the model list at different paths: the native
+     * {@code /v1/models} under the configured base, or an OpenAI-compatible route at the
+     * origin ({@code /compatible-mode/v1/models} or {@code /v1/models}). Probe them in order
+     * and accept the first that answers; other providers use their single conventional path.
+     */
+    private List<HttpRequest> modelListingRequests(LlmConfigVO config) {
+        if (!"anthropic".equals(normalize(config.getProvider()))) {
+            return List.of(getRequest(config, modelsUri(config)));
+        }
+        URI base = URI.create(config.getApiBase().trim());
+        String origin = base.getScheme() + "://" + base.getRawAuthority();
+        List<URI> candidates = List.of(
+                LlmApiBase.endpoint(config.getApiBase(), "/v1/models"),
+                URI.create(origin + "/compatible-mode/v1/models"),
+                URI.create(origin + "/v1/models"));
+        List<HttpRequest> requests = new ArrayList<>();
+        for (URI uri : candidates) {
+            HttpRequest.Builder builder = HttpRequest.newBuilder()
+                    .uri(uri)
+                    .timeout(requestTimeout)
+                    .header("Accept", "application/json")
+                    .header("anthropic-version", "2023-06-01")
+                    .GET();
+            if (StringUtils.hasText(config.getApiKey())) {
+                String key = config.getApiKey().trim();
+                builder.header("Authorization", "Bearer " + key);
+                builder.header("x-api-key", key);
+            }
+            requests.add(builder.build());
+        }
+        return requests;
+    }
+
+    private List<LlmModelItemVO> fetchModels(HttpRequest request) {
         try {
             HttpResponse<LimitedBody> response = httpClient.send(request, limitedBodyHandler());
             String responseBody = checkedBody(response.body());
@@ -397,7 +444,7 @@ public class OpenAiCompatibleLlmClient {
         if (!supports(config)) {
             throw new LlmGatewayException(400, "llm.config.unsupported_provider",
                     "LLM provider is not supported by the OpenAI-compatible gateway",
-                    "Use one of: openai, deepseek, tongyi, ollama.");
+                    "Use one of: openai, deepseek, tongyi, ollama, anthropic.");
         }
         if (!StringUtils.hasText(config.getApiBase())) {
             throw new LlmGatewayException(400, "llm.config.missing_api_base",
@@ -439,11 +486,13 @@ public class OpenAiCompatibleLlmClient {
                         "LLM provider returned a malformed model response",
                         "Check whether the provider endpoint is compatible with OpenAI model listing.");
             }
-            List<LlmModelItemVO> models = new ArrayList<>();
+            record ListedModel(String id, String name, long created) { }
+            List<ListedModel> models = new ArrayList<>();
             data.forEach(item -> {
                 String id = item.isTextual() ? item.asText() : item.path("id").asText();
-                if (StringUtils.hasText(id)) {
-                    models.add(new LlmModelItemVO(id, item.path("name").asText(id)));
+                if (StringUtils.hasText(id) && isChatModel(id)) {
+                    models.add(new ListedModel(id, item.path("name").asText(id),
+                            item.path("created").asLong(0)));
                 }
             });
             if (models.isEmpty()) {
@@ -451,12 +500,26 @@ public class OpenAiCompatibleLlmClient {
                         "LLM provider returned no models",
                         "Check whether the configured account can access any models.");
             }
-            return models;
+            // Newest first; List.sort is stable, so models sharing a created timestamp keep
+            // the gateway's order.
+            models.sort(Comparator.comparingLong(ListedModel::created).reversed());
+            return models.stream()
+                    .map(model -> new LlmModelItemVO(model.id(), model.name()))
+                    .collect(Collectors.toList());
         } catch (JsonProcessingException exception) {
             throw new LlmGatewayException(502, "llm.provider.malformed_response",
                     "LLM provider returned a non-JSON model response",
                     "Check whether the provider endpoint is compatible with OpenAI model listing.", exception);
         }
+    }
+
+    // OpenAI-compatible listings carry no capability field, so non-chat modalities are
+    // recognized by id keywords only.
+    private static boolean isChatModel(String id) {
+        String lower = id.toLowerCase(Locale.ROOT);
+        return !(lower.contains("image") || lower.contains("video") || lower.contains("audio")
+                || lower.contains("tts") || lower.contains("asr") || lower.contains("whisper")
+                || lower.contains("dall-e"));
     }
 
     private String parseCompletion(String body) {

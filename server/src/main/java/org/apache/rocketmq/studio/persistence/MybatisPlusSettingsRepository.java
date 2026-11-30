@@ -76,7 +76,7 @@ public class MybatisPlusSettingsRepository implements SettingsRepository {
                     .requireLogin(false)
                     .llmProvider("tongyi")
                     .apiKey("")
-                    .model("qwen3.8-max")
+                    .model("qwen4-max")
                     .baseUrl("")
                     .build();
         }

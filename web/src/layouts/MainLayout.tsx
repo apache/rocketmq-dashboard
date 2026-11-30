@@ -303,7 +303,7 @@ const MainLayout = () => {
               font: 'inherit',
             }}
           >
-            🏠
+            <House size={14} weight="duotone" aria-hidden />
           </button>
         ),
         key: 'home',

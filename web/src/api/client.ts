@@ -129,7 +129,9 @@ client.interceptors.response.use(
     const errorMessage = getBusinessError(response.data);
     if (errorMessage) {
       message.error(errorMessage);
-      return Promise.reject(new Error(errorMessage));
+      const notified = new Error(errorMessage) as Error & { notified?: boolean };
+      notified.notified = true;
+      return Promise.reject(notified);
     }
     return response;
   },

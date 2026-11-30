@@ -207,7 +207,7 @@ describe('K8sCertsPage', () => {
     renderPage();
 
     await screen.findByText('rocketmq-prod-tls');
-    await user.type(screen.getByPlaceholderText('搜索 k8s ID 或集群'), `${query}{enter}`);
+    await user.type(screen.getByPlaceholderText('搜索 K8s ID 或集群'), `${query}{enter}`);
 
     expect(screen.getByText(expected)).toBeInTheDocument();
     expect(screen.queryByText(hidden)).not.toBeInTheDocument();

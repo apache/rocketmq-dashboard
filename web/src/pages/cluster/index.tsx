@@ -1817,7 +1817,7 @@ const ClusterPage = () => {
 
     const proxyColumns: ColumnsType<ProxyRow> = [
       {
-        title: t('cluster.brokerClusterName'),
+        title: t('cluster.proxyClusterName'),
         dataIndex: 'nsClusterName',
         key: 'nsClusterName',
         minWidth: 160,

@@ -67,6 +67,8 @@ public class LlmConfigService {
                     new LlmModelItemVO("gpt-5.6-terra", "GPT-5.6 Terra"),
                     new LlmModelItemVO("gpt-5.6-luna", "GPT-5.6 Luna")),
             ANTHROPIC, List.of(
+                    new LlmModelItemVO("qwen4-max", "qwen4-max"),
+                    new LlmModelItemVO("qwen3.8-max", "qwen3.8-max"),
                     new LlmModelItemVO("claude-fable-5", "Claude Fable 5"),
                     new LlmModelItemVO("claude-opus-5", "Claude Opus 5"),
                     new LlmModelItemVO("claude-opus-4-8", "Claude Opus 4.8"),
@@ -75,9 +77,13 @@ public class LlmConfigService {
                     new LlmModelItemVO("claude-sonnet-4-6", "Claude Sonnet 4.6"),
                     new LlmModelItemVO("claude-haiku-4-5", "Claude Haiku 4.5")),
             "deepseek", List.of(
+                    new LlmModelItemVO("deepseek-v4-pro", "deepseek-v4-pro"),
+                    new LlmModelItemVO("deepseek-v4-flash", "deepseek-v4-flash"),
                     new LlmModelItemVO("deepseek-chat", "DeepSeek Chat"),
                     new LlmModelItemVO("deepseek-reasoner", "DeepSeek Reasoner")),
             "tongyi", List.of(
+                    new LlmModelItemVO("qwen4-max", "qwen4-max"),
+                    new LlmModelItemVO("qwen4-plus", "qwen4-plus"),
                     new LlmModelItemVO("qwen3.8-max", "qwen3.8-max"),
                     new LlmModelItemVO("qwen3.7-max", "qwen3.7-max"),
                     new LlmModelItemVO("qwen3.7-plus", "qwen3.7-plus"),
