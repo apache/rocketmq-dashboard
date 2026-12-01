@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import { isMockMode } from './dataMode';
 import * as aclApi from '../api/acl';
 import type {
@@ -39,6 +56,16 @@ function copyAclUser(user: AclUser): AclUser {
     ...user,
     clusters: [...user.clusters],
   };
+}
+
+// AclService guards the ACL write fields with StringUtils.hasText and answers 400; a
+// whitespace-only value must not reach the mock store either (the dialogs' `required` rules
+// accept it). Only a value that is blank after trimming is rejected; what is stored is the
+// value as sent, like the backend.
+function requireAclText(value: string | null | undefined, field: string): void {
+  if (!(value ?? '').trim()) {
+    throw new Error(`${field} is required`);
+  }
 }
 
 export async function listAclRules(params?: AclRuleQuery): Promise<PageResult<AclRule>> {
@@ -128,6 +155,8 @@ export async function createAclRule(
   data: Partial<AclRule> & { instanceId?: string },
 ): Promise<AclRule> {
   if (isMockMode()) {
+    requireAclText(data.principal, 'ACL principal');
+    requireAclText(data.resource, 'ACL resource');
     const rule: AclRule = {
       id: Date.now(),
       principal: '',
@@ -177,6 +206,7 @@ export async function createAclUser(
   data: Partial<AclUser> & { instanceId?: string },
 ): Promise<AclUser> {
   if (isMockMode()) {
+    requireAclText(data.username, 'ACL username');
     const user: AclUser = {
       id: Date.now(),
       username: '',
@@ -253,6 +283,7 @@ export async function createAndUpdatePlainAccessConfig(
 ): Promise<PlainAccessConfig> {
   if (isMockMode()) {
     const accessKey = (data.accessKey ?? '').trim();
+    requireAclText(accessKey, 'accessKey');
     const providedSecret = (data.secretKey ?? '').trim();
     const existing = aclPlainAccessState.find((a) => a.accessKey === accessKey);
     if (!providedSecret && !existing) {

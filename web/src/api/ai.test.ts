@@ -18,6 +18,7 @@
 import MockAdapter from 'axios-mock-adapter';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import client from './client';
+import { persistAuthSession } from '../stores/authStorage';
 import {
   AiStreamError,
   attachRunStream,
@@ -312,6 +313,30 @@ describe('AI API', () => {
       expect(events).toEqual([{ type: 'text_delta', content: 'hello' }]);
     });
 
+    it.each(['\r\n\n', '\n\r\n', '\r\r\n'])(
+      'dispatches a frame with mixed SSE line endings %j',
+      async (boundary) => {
+        const frame = `event: agent\ndata: ${JSON.stringify({ type: 'text_delta', content: 'hello' })}${boundary}`;
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(eventStreamResponse([frame + doneFrame()])));
+        const events: ChatSseEvent[] = [];
+
+        await openRunStream(7, body, { onEvent: (event) => events.push(event) });
+
+        expect(events).toEqual([{ type: 'text_delta', content: 'hello' }]);
+      },
+    );
+
+    it('does not treat one CRLF as a blank line between frames', async () => {
+      const stream =
+        'event: agent\r\ndata: {"type":"text_delta","content":"hello"}\r\n' +
+        'event: done\r\ndata: {}\r\n\r\n';
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(eventStreamResponse([stream])));
+
+      await expect(openRunStream(7, body, { onEvent: vi.fn() })).rejects.toMatchObject({
+        code: 'llm.stream.malformed_event',
+      } satisfies Partial<AiStreamError>);
+    });
+
     it('dispatchesMultipleAgentFramesDeliveredInOneChunkTest', async () => {
       vi.stubGlobal(
         'fetch',
@@ -397,6 +422,48 @@ describe('AI API', () => {
       expect(onCancel).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+      ['heartbeat', ':hb\n\n'],
+      ['agent', agentFrame({ type: 'text_delta', content: 'hi' })],
+    ])('rejectsOversizedRemainderAfter%sBeforeReadingAgainTest', async (_name, prefix) => {
+      vi.useFakeTimers();
+      const onCancel = vi.fn();
+      const response = eventStreamResponse(
+        [`${prefix}event: agent\ndata: ${'x'.repeat(1024 * 1024)}`],
+        onCancel,
+      );
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+      const failure = vi.fn();
+      const stream = openRunStream(7, body, { onEvent: vi.fn() }).catch(failure);
+
+      await vi.advanceTimersByTimeAsync(0);
+      const failedImmediately = failure.mock.calls.length === 1;
+      // Also settle the unfixed reader so a failed assertion cannot leave a pending stream.
+      await vi.advanceTimersByTimeAsync(31_000);
+      await stream;
+
+      expect(failedImmediately).toBe(true);
+      expect(failure).toHaveBeenCalledWith(
+        expect.objectContaining({ code: 'llm.stream.event_too_large' }),
+      );
+      expect(onCancel).toHaveBeenCalledOnce();
+    });
+
+    it('acceptsLargeChunksContainingIndividuallyBoundedFramesTest', async () => {
+      const content = 'x'.repeat(600 * 1024);
+      const frame = agentFrame({ type: 'text_delta', content });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(eventStreamResponse([frame + frame + doneFrame()])),
+      );
+      const onEvent = vi.fn();
+
+      await openRunStream(7, body, { onEvent });
+
+      expect(onEvent).toHaveBeenCalledTimes(2);
+      expect(onEvent).toHaveBeenLastCalledWith({ type: 'text_delta', content });
+    });
+
     it('throwsStructuredErrorsFromErrorFramesTest', async () => {
       vi.stubGlobal(
         'fetch',
@@ -448,6 +515,23 @@ describe('AI API', () => {
       } satisfies Partial<AiStreamError>);
     });
 
+    it.each(['null', '[]', '42', '"text"'])(
+      'rejects a non-object agent payload as malformed: %s',
+      async (payload) => {
+        vi.stubGlobal(
+          'fetch',
+          vi.fn().mockResolvedValue(eventStreamResponse([`event: agent\ndata: ${payload}\n\n`])),
+        );
+        const onEvent = vi.fn();
+
+        await expect(openRunStream(7, body, { onEvent })).rejects.toMatchObject({
+          name: 'AiStreamError',
+          code: 'llm.stream.malformed_event',
+        } satisfies Partial<AiStreamError>);
+        expect(onEvent).not.toHaveBeenCalled();
+      },
+    );
+
     it('rejectsAResponseThatIsNotAnEventStreamTest', async () => {
       // A buffering gateway answers 200 with HTML and then yields nothing: without this guard the
       // UI spins forever with an empty console.
@@ -470,6 +554,40 @@ describe('AI API', () => {
       await expect(openRunStream(7, body, { onEvent: vi.fn() })).rejects.toThrow(
         /text\/html;charset=utf-8/,
       );
+    });
+
+    it.each(['open', 'attach'] as const)(
+      'cancelsRejectedContentTypeResponseFor%sTest',
+      async (entryPoint) => {
+        const onCancel = vi.fn();
+        const response = new Response(new ReadableStream({ cancel: onCancel }), {
+          headers: { 'content-type': 'text/html' },
+        });
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+
+        const stream =
+          entryPoint === 'open'
+            ? openRunStream(7, body, { onEvent: vi.fn() })
+            : attachRunStream(41, 0, { onEvent: vi.fn() });
+
+        await expect(stream).rejects.toMatchObject({
+          code: 'llm.stream.unexpected_content_type',
+        });
+        expect(onCancel).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('preservesContentTypeErrorWhenCancellingTheBodyFailsTest', async () => {
+      const onCancel = vi.fn().mockRejectedValue(new Error('cancel failed'));
+      const response = new Response(new ReadableStream({ cancel: onCancel }), {
+        headers: { 'content-type': 'text/html' },
+      });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+
+      await expect(attachRunStream(41, 0, { onEvent: vi.fn() })).rejects.toMatchObject({
+        code: 'llm.stream.unexpected_content_type',
+      });
+      expect(onCancel).toHaveBeenCalledOnce();
     });
 
     it('rejectsAResponseWithoutAnyContentTypeTest', async () => {
@@ -563,6 +681,26 @@ describe('AI API', () => {
 
       expect(localStorage.getItem('rocketmq-studio-user')).toBeNull();
       expect(localStorage.getItem('rocketmq-studio-user-admin')).toBeNull();
+    });
+
+    it('preserves a newer login when a stale stream request returns 401', async () => {
+      localStorage.setItem('rocketmq-studio-user', 'old-admin');
+      localStorage.setItem('rocketmq-studio-user-admin', 'true');
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockImplementation(async () =>
+            jsonResponse({ code: 401, message: 'Unauthorized', data: null }, 401, 'Unauthorized'),
+          ),
+      );
+
+      const pending = openRunStream(7, body, { onEvent: vi.fn() });
+      persistAuthSession('new-admin', 2, true);
+
+      await expect(pending).rejects.toMatchObject({ status: 401 });
+      expect(localStorage.getItem('rocketmq-studio-user')).toBe('new-admin');
+      expect(localStorage.getItem('rocketmq-studio-user-admin')).toBe('true');
     });
 
     it('timesOutWhenNoByteArrivesForTwiceTheServerHeartbeatTest', async () => {

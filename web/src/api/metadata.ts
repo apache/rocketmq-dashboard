@@ -1,6 +1,18 @@
 /*
  * Licensed to the Apache Software Foundation (ASF) under one or more
- * contributor license agreements.
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 
 import client from './client';
@@ -19,6 +31,8 @@ export interface Topic {
   tps: number;
   consumerGroupCount: number;
   remark: string;
+  /** Create-only TTL of a Lite parent topic in minutes (type=LITE); never sent on updates. */
+  liteTtlMinutes?: number;
   gmtCreate: string;
   gmtModified: string;
 }
@@ -102,6 +116,8 @@ export interface ConsumerGroup {
   /** Confirmed online clients; -1 means the connection inventory is unavailable. */
   onlineInstances: number;
   totalLag: number;
+  /** Explicit false means the aggregate consumption statistics are unavailable. */
+  consumeStatsAvailable?: boolean;
   subscribedTopics: string[];
   subscriptionDataType: string;
   deliveryOrderType?: string;
@@ -109,6 +125,11 @@ export interface ConsumerGroup {
   gmtCreate: string;
   gmtModified: string;
   delaySeconds: number;
+  /**
+   * Whether the broker consume stats carried a consumed-message timestamp. When false,
+   * `delaySeconds` is the provider's placeholder zero, not a measured delay.
+   */
+  consumptionTimestampAvailable?: boolean;
   instances: ConsumerInstance[];
 }
 
@@ -174,6 +195,8 @@ export interface ConsumerGroupQuery {
   instanceId?: string;
   clusterId?: string;
   search?: string;
+  /** Subscription mode filter ("Push" / "Pop"); absent or "ALL" means no restriction. */
+  subscriptionMode?: string;
 }
 
 export interface ConsumerGroupPageQuery extends ConsumerGroupQuery {
@@ -183,7 +206,6 @@ export interface ConsumerGroupPageQuery extends ConsumerGroupQuery {
 
 export interface ConsumerGroupExportQuery extends ConsumerGroupQuery {
   names?: string[];
-  subscriptionMode?: string;
 }
 
 export interface ImportConsumerGroupsRequest {
@@ -205,6 +227,15 @@ export interface ImportConsumerGroupsResult {
 }
 
 // ─── Topic API ──────────────────────────────────────────────────
+export interface TopicFeatures {
+  mixedTypeEnabled: boolean;
+}
+
+export async function getTopicFeatures() {
+  const res = await client.get<{ data: TopicFeatures }>('/topics/features');
+  return res.data.data;
+}
+
 export async function listTopics(params?: TopicQuery) {
   const res = await client.get<{ data: Topic[] }>('/topics', { params });
   return res.data.data;

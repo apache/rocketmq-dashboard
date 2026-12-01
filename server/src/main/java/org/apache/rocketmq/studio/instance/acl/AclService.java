@@ -25,6 +25,7 @@ import org.apache.rocketmq.remoting.protocol.body.UserInfo;
 import org.apache.rocketmq.tools.admin.DefaultMQAdminExt;
 import org.apache.rocketmq.studio.common.domain.PageResult;
 import org.apache.rocketmq.studio.common.exception.BusinessException;
+import org.apache.rocketmq.studio.common.util.TextBounds;
 import org.apache.rocketmq.studio.common.util.Pagination;
 import org.apache.rocketmq.studio.common.domain.enums.InstanceVendor;
 import org.apache.rocketmq.studio.common.util.CredentialUtils;
@@ -59,6 +60,11 @@ import java.util.Properties;
 public class AclService {
 
     private static final SecureRandom CREDENTIAL_RANDOM = new SecureRandom();
+    /**
+     * Width of the ACL identity columns the write paths store their text in: {@code
+     * rmq_acl_user.username} and {@code rmq_acl_rule.principal} are both {@code VARCHAR(128)}.
+     */
+    static final int MAX_ACL_IDENTITY_CODE_POINTS = 128;
     private static final int DEFAULT_RULE_PAGE_SIZE = 20;
     private static final int MAX_PAGE_SIZE = 100;
     /** Broker ACL 2.0 subjects are prefixed with {@code User:}; the store uses {@code user:}. */
@@ -101,6 +107,16 @@ public class AclService {
 
     public PageResult<AclRuleVO> listRules(String principal, String resource, String scope, String decision,
             String instanceId, Integer page, Integer pageSize) {
+        return listRules(principal, resource, scope, decision, null, instanceId, page, pageSize);
+    }
+
+    /**
+     * @param aclVersion restricts the page to one ACL version ({@code 1.0}/{@code 2.0}); the console
+     *                   has offered this filter all along, and the repository predicate existed, but
+     *                   nothing carried the value from the request to it.
+     */
+    public PageResult<AclRuleVO> listRules(String principal, String resource, String scope, String decision,
+            String aclVersion, String instanceId, Integer page, Integer pageSize) {
         int normalizedPage = requireValidPage(page);
         int normalizedPageSize = requireValidPageSize(pageSize);
         requireAcl2Supported(instanceId);
@@ -109,12 +125,14 @@ public class AclService {
                     .filter(rule -> containsIgnoreCase(rule.getResource(), resource))
                     .filter(rule -> equalsIgnoreCase(rule.getScope(), scope))
                     .filter(rule -> equalsIgnoreCase(rule.getDecision(), decision))
+                    .filter(rule -> equalsIgnoreCase(rule.getAclVersion(), aclVersion))
                     .toList();
             return toUtcWire(paginateRules(filtered, normalizedPage, normalizedPageSize));
         }
-        log.info("Listing ACL rules for principal={}, resource={}, scope={}, decision={}, page={}, pageSize={}",
-                principal, resource, scope, decision, normalizedPage, normalizedPageSize);
-        return toUtcWire(aclRepository.findRulePage(principal, resource, scope, decision, null,
+        log.info("Listing ACL rules for principal={}, resource={}, scope={}, decision={}, aclVersion={},"
+                        + " page={}, pageSize={}",
+                principal, resource, scope, decision, aclVersion, normalizedPage, normalizedPageSize);
+        return toUtcWire(aclRepository.findRulePage(principal, resource, scope, decision, aclVersion,
                 normalizedPage, normalizedPageSize));
     }
 
@@ -128,6 +146,7 @@ public class AclService {
         if (!StringUtils.hasText(rule.getPrincipal())) {
             throw new BusinessException(400, "ACL principal is required");
         }
+        requireIdentityWithinColumn(rule.getPrincipal(), "principal");
         if (!StringUtils.hasText(rule.getResource())) {
             throw new BusinessException(400, "ACL resource is required");
         }
@@ -170,6 +189,7 @@ public class AclService {
         if (isTencentInstance(instanceId)) {
             return tencentAclService.updateRule(instanceId, rule);
         }
+        requireIdentityWithinColumn(rule.getPrincipal(), "principal");
         if (rule.getId() == null) {
             throw new BusinessException(400, "ACL rule id is required");
         }
@@ -195,13 +215,24 @@ public class AclService {
 
 
     public List<AclUserVO> listUsers(String instanceId) {
+        return listUsers(instanceId, null);
+    }
+
+    public List<AclUserVO> listUsers(String instanceId, String keyword) {
+        String query = keyword == null ? "" : keyword.trim();
         if (isTencentInstance(instanceId)) {
             return tencentAclService.listUsers(instanceId).stream()
+                    .filter(user -> query.isEmpty()
+                            || containsIgnoreCase(user.getUsername(), query)
+                            || containsIgnoreCase(user.getAccessKey(), query))
                     .map(this::forWire)
                     .toList();
         }
         log.info("Listing ACL users");
         return aclRepository.findUsers().stream()
+                .filter(user -> query.isEmpty()
+                        || containsIgnoreCase(user.getUsername(), query)
+                        || containsIgnoreCase(user.getAccessKey(), query))
                 .map(this::forWire)
                 .toList();
     }
@@ -241,6 +272,7 @@ public class AclService {
         if (!StringUtils.hasText(user.getUsername())) {
             throw new BusinessException(400, "ACL username is required");
         }
+        requireIdentityWithinColumn(user.getUsername(), "username");
         user.setAccessKey(randomCredentialToken());
         user.setSecretKey(randomCredentialToken());
         user.setGmtCreate(LocalDateTime.now());
@@ -256,6 +288,7 @@ public class AclService {
         if (isTencentInstance(instanceId)) {
             return tencentAclService.updateUser(instanceId, user.toAclUserVO());
         }
+        requireIdentityWithinColumn(user.getUsername(), "username");
         if (!StringUtils.hasText(user.getId())) {
             throw new BusinessException(400, "ACL user id is required");
         }
@@ -333,7 +366,7 @@ public class AclService {
         }
         log.info("Creating/updating plain access config accessKey={}", config.getAccessKey());
         PlainAccessConfigVO saved = aclRepository.createAndUpdatePlainAccessConfig(config);
-        String auditDetail = "admin=" + saved.isAdmin()
+        String auditDetail = "admin=" + Boolean.TRUE.equals(saved.getAdmin())
                 + ", whiteRemoteAddressConfigured="
                 + StringUtils.hasText(saved.getWhiteRemoteAddress());
         recordAudit("UPSERT_PLAIN_ACCESS_CONFIG", "ACL_USER", saved.getAccessKey(), null,
@@ -369,7 +402,7 @@ public class AclService {
         log.info("Pushing {} ACL account(s) of instance {} to the brokers", plans.size(), instanceId);
         return runtimeAdminClientResolver.execute(instanceId, admin -> {
             DefaultMQAdminExt adminExt = (DefaultMQAdminExt) admin;
-            List<String> masters = masterAddresses(adminExt);
+            List<String> masters = masterAddresses(adminExt, instanceId);
             if (!masters.isEmpty() && !acl2Enabled(adminExt, masters.get(0))) {
                 throw new BusinessException(409, "Broker ACL 2.0 is not enabled on "
                         + masters.get(0) + "; set authenticationEnabled=true and "
@@ -437,6 +470,16 @@ public class AclService {
                 continue;
             }
             String resource = brokerResource(rule);
+            if (resource == null) {
+                // A rule without a resource type does not say whether its resource names a topic
+                // or a group. Pushing it as the ANY resource would widen a named grant to the
+                // whole cluster, so it is skipped with a reason like every other rule the broker
+                // model cannot express.
+                skipped.add(rule.getResource() + ": resource type "
+                        + (rule.getResourceType() == null ? "" : rule.getResourceType())
+                        + " has no broker ACL equivalent");
+                continue;
+            }
             entries.add(AclInfo.PolicyEntryInfo.of(resource, actions,
                     splitWhiteList(user.getWhiteRemoteAddress()),
                     (rule.getDecision() == null ? "" : rule.getDecision()).toUpperCase(Locale.ROOT)));
@@ -491,12 +534,21 @@ public class AclService {
         }
     }
 
-    private List<String> masterAddresses(DefaultMQAdminExt adminExt) throws Exception {
+    /**
+     * The master brokers this push may write to. The instance's configured cluster decides the set,
+     * through the same scope the ACL read uses ({@link AclBrokerScope}): a NameServer shared by
+     * several clusters must not receive this instance's accounts and policies on the clusters it is
+     * not bound to. An instance that names no cluster keeps every master of the endpoint.
+     */
+    private List<String> masterAddresses(DefaultMQAdminExt adminExt, String instanceId) throws Exception {
         ClusterInfo clusterInfo = adminExt.examineBrokerClusterInfo();
         if (clusterInfo == null || clusterInfo.getBrokerAddrTable() == null) {
             return List.of();
         }
-        return clusterInfo.getBrokerAddrTable().values().stream()
+        String configuredCluster = StringUtils.hasText(instanceId)
+                ? runtimeAdminClientResolver.configuredClusterName(instanceId) : null;
+        return AclBrokerScope.scopedBrokerNames(clusterInfo, configuredCluster).stream()
+                .map(clusterInfo.getBrokerAddrTable()::get)
                 .filter(broker -> broker != null && broker.getBrokerAddrs() != null)
                 .map(broker -> broker.getBrokerAddrs().get(MixAll.MASTER_ID))
                 .filter(Objects::nonNull)
@@ -507,7 +559,9 @@ public class AclService {
     /**
      * Broker ACL 2.0 resources are typed strings ("Topic:orders", "Group:cg"); a bare name parses
      * to a null resource and the broker rejects the entry with CODE 16. Cluster-scoped rules map to
-     * the ANY resource, which the broker stores as "*".
+     * the ANY resource, which the broker stores as "*". A rule with no resource type (or one the
+     * broker model has no equivalent for) returns {@code null}: its resource name cannot be typed,
+     * and pushing it as ANY would widen a named grant to the whole cluster.
      */
     private String brokerResource(AclRuleVO rule) {
         String type = rule.getResourceType() == null ? "" : rule.getResourceType();
@@ -517,7 +571,10 @@ public class AclService {
         if ("Group".equalsIgnoreCase(type)) {
             return "Group:" + rule.getResource();
         }
-        return "*";
+        if ("Cluster".equalsIgnoreCase(type)) {
+            return "*";
+        }
+        return null;
     }
 
     /** ALL expands to both message directions; anything else the broker cannot act on is dropped. */
@@ -635,6 +692,21 @@ public class AclService {
      * ACL rather than the Apache broker auth module). When the broker version cannot be resolved
      * the guard is permissive and lets the operation through to avoid false positives.
      */
+    /**
+     * Bounds an ACL identity to the width of the column that stores it. Letting a longer value
+     * through does not store it: MySQL rejects the write, so the caller would receive a 500 from
+     * the persistence layer instead of the validation error the surrounding paths already return.
+     * Counted in code points, the unit MySQL counts a {@code varchar} in, and applied here rather
+     * than only on the request DTOs because the tool handlers build these values in code and never
+     * pass through bean validation.
+     */
+    private static void requireIdentityWithinColumn(String value, String fieldName) {
+        if (TextBounds.codePointCount(value) > MAX_ACL_IDENTITY_CODE_POINTS) {
+            throw new BusinessException(400,
+                    fieldName + " must not exceed " + MAX_ACL_IDENTITY_CODE_POINTS + " characters");
+        }
+    }
+
     private void requireAcl2Supported(String instanceId) {
         if (isTencentInstance(instanceId)) {
             return;
@@ -781,6 +853,21 @@ public class AclService {
     private static LocalDateTime toUtcWire(LocalDateTime serverLocal) {
         return serverLocal == null ? null : serverLocal.atZone(ZoneId.systemDefault())
                 .withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime();
+    }
+
+    /**
+     * The UTC wire form of a stored rule. The write paths echo the stored server-local base for form
+     * prefill; callers that hand the row to something else - the tool layer returns it as a result,
+     * and every other tool output uses the read path's clock - convert it with this.
+     */
+    public static AclRuleVO utcWire(AclRuleVO rule) {
+        if (rule == null) {
+            return null;
+        }
+        // Convert in place: the echo is the object the service returns, and callers that compare it
+        // by identity keep doing so.
+        rule.setGmtCreate(toUtcWire(rule.getGmtCreate()));
+        return rule;
     }
 
     private static AclRuleVO toUtcWire(AclRuleVO rule) {

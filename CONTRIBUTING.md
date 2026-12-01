@@ -5,12 +5,12 @@ development environment, how changes are reviewed and merged, and what we expect
 pull request.
 
 RocketMQ Studio is developed in this repository (`apache/rocketmq-dashboard`) on the
-**`rocketmq-studio`** branch, which is also the repository default branch. All pull requests must
-target `rocketmq-studio`.
+**`master`** branch, which is also the repository default branch. All pull requests must
+target `master`.
 
 | Branch | Role |
 |--------|------|
-| `rocketmq-studio` | RocketMQ Studio trunk — base your branches and pull requests on it |
+| `master` | RocketMQ Studio trunk — base your branches and pull requests on it |
 | `master_archive` | Archive of the legacy rocketmq-dashboard code that lived on the trunk before. Read-only history, not for development |
 
 Recommended background reading:
@@ -44,27 +44,33 @@ so that URL answers only when you run the backend directly (see below). See
 
 ### Run the backend only
 
+Run this command from the repository root. The subshell preserves that working directory
+for the next command.
+
 ```bash
-cd server
-mvn -B -ntp spring-boot:run          # or: mvn -B -ntp package -DskipTests
+(cd server && mvn -B -ntp spring-boot:run)   # or: (cd server && mvn -B -ntp package -DskipTests)
 ```
 
 ### Run the frontend only
 
+Run this command from the repository root. The subshell preserves that working directory
+for the next command.
+
 ```bash
-cd web
-npm ci
-npm run dev                          # Vite dev server with hot reload
+(cd web && npm ci && npm run dev)    # Vite dev server with hot reload
 ```
 
 ## Tests
 
+Run these commands from the repository root. Each subshell preserves that working directory
+for the next command.
+
 ```bash
 # Backend unit + integration tests (also runs the ArchUnit architecture checks)
-cd server && mvn -B -ntp test
+(cd server && mvn -B -ntp test)
 
 # Frontend tests (vitest), lint and production build
-cd web && npm test && npm run lint && npm run build
+(cd web && npm test && npm run lint && npm run build)
 ```
 
 The backend integration tests (`@SpringBootTest`) talk to a real datasource, so they need a
@@ -73,7 +79,7 @@ is to start the bundled one, which loads `server/src/main/resources/db/schema.sq
 automatically:
 
 ```bash
-cd deploy && docker compose up -d mysql
+(cd deploy && docker compose up -d mysql)
 ```
 
 Non-trivial changes need tests. Name test methods `somethingHappensTest` (suffix `Test`),
@@ -91,18 +97,18 @@ English strings to `web/src/i18n/` whenever you add UI text.
    projects decide by consensus: a new feature, a new API or a large refactor should be
    agreed on in the issue before the implementation lands. This saves you from having a
    finished pull request rejected on design grounds.
-4. **Fork, branch, commit.** Create your branch from `rocketmq-studio`:
+4. **Fork, branch, commit.** Create your branch from `master`:
 
    ```bash
    git clone git@github.com:<your-username>/rocketmq-dashboard.git
    git remote add upstream https://github.com/apache/rocketmq-dashboard.git
-   git fetch upstream rocketmq-studio
-   git checkout -b <your-topic> upstream/rocketmq-studio
+   git fetch upstream master
+   git checkout -b <your-topic> upstream/master
    ```
 
-5. **Open a pull request against `rocketmq-studio`** and link the issue with `Fixes #<issue-id>` so
+5. **Open a pull request against `master`** and link the issue with `Fixes #<issue-id>` so
    it closes automatically on merge.
-6. **Keep it current.** Rebase onto `upstream/rocketmq-studio` when the branch moves; force-push
+6. **Keep it current.** Rebase onto `upstream/master` when the branch moves; force-push
    your own fork branch as needed.
 
 Pull requests are merged with **squash merge only**, so the merged commit message becomes
@@ -175,6 +181,16 @@ The rules below are enforced by review or by the build; details and rationale li
   `tableLayout="fixed"` unsized columns share the whole `scroll.x` evenly and push the
   action column past the viewport. Verify in a real browser after adding or resizing
   columns.
+- **Row density**: a list row — table row or card-list row — renders on ONE line by default,
+  because every extra line costs a row of the page's visible budget. Long text gets
+  `ellipsis` plus a `Tooltip` with the full value; secondary facts (ids, timestamps, counts,
+  reasons) share the same line as bounded ellipsized segments or move into a Tooltip / an
+  on-demand expansion, never into stacked lines of their own. Multi-line detail belongs
+  behind an explicit user action (expand, modal, drawer). Row padding stays tight
+  (`size="small"` tables or ≤8px vertical padding on card rows). Reference implementations:
+  the alert deliveries table (`web/src/pages/ops/notificationDeliveries.tsx`) and the alert
+  events list (`web/src/pages/ops/systemAlerts.tsx`). Anything that must stay multi-line
+  (stacked tool output, code blocks, transcripts) is an exception, not a pattern.
 - **Configuration**: `server/src/main/resources/application.yml` keeps environment-variable
   overrides minimal. Only genuinely deployment-specific values — datasource coordinates,
   credentials and secrets, external endpoints (Prometheus, NameServer, LLM), and deployment
@@ -189,7 +205,7 @@ The rules below are enforced by review or by the build; details and rationale li
 Maintainers review pull requests in the order they arrive. Expect a `Request changes` review
 when something needs rework — push the fixes to the same branch and the review continues.
 
-This repository runs a **stale bot that closes issues and pull requests after 7 days without
+This repository runs a **stale bot that closes issues and pull requests after 180 days without
 activity** (`.github/workflows/stale.yml`). If your pull request is waiting on you, respond
 within that window; if it is waiting on a maintainer, leave a comment to reset the timer or
 ask for the `pinned` label. A closed pull request can be reopened as long as its branch still

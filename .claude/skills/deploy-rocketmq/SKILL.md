@@ -37,7 +37,8 @@ description: 部署 RocketMQ Studio 与开源 RocketMQ。当用户说 部署 stu
 
 ### 测试集群可直接操作（用户授权 2026-10-14）
 
-为验证 studio 功能，**测试环境（ECS 47.98.43.243 + ACK `rocketmq1` 命名空间）可以直接操作，无需先问**：
+为验证 studio 功能，**测试环境（ECS + ACK `rocketmq1` 命名空间；地址一律从本地 `export` 的
+`SSH_TARGET` / `STUDIO_URL` 环境变量取，仓库不存真实 IP）可以直接操作，无需先问**：
 含改 broker 配置、重启 broker / Pod、重启 ECS 上的 `rmq-loadgen` 容器、开 ACL、建演示 topic/group 等
 破坏性动作。前提是操作后**恢复原状**，或在 `rocketmq-studio-docs/progress/` 当日文档里记录留存状态。
 生产/预发集群不在此授权内。
@@ -216,14 +217,16 @@ $SSH 'cd /opt/rocketmq/rocketmq && ./build.sh'
 ```
 
 - `build.sh` 自动判断地理位置：国内切阿里 apt/Maven 源，国外用默认源。
-- Dockerfile 为多阶段构建：builder 阶段 `git clone --depth 1 -b develop
+- Dockerfile 为多阶段构建：builder 阶段 `git clone --depth 1 -b rocketmq-all-5.5.0
   https://github.com/apache/rocketmq.git` 后执行
   `mvn -Prelease-all -DskipTests clean install`，运行阶段仅保留
   `bin/ conf/ lib/` 产物，基础镜像 `alibabadragonwell/dragonwell:17-anolis`（yum 系，国内拉取快）。
 - 构建阶段需访问 github.com，国内机器若 clone 慢或失败，用
   `--build-arg ROCKETMQ_REPO=<镜像仓库地址>` 换源。
-- 首次构建需 10-20 分钟；如需指定其他分支或 tag：
-  `./build.sh --build-arg ROCKETMQ_BRANCH=rocketmq-all-5.5.0`
+- 首次构建需 10-20 分钟；默认钉已发布 tag（与 `server/pom.xml` 的 `rocketmq.version` 对齐），
+  换版本用 `./build.sh --build-arg ROCKETMQ_BRANCH=rocketmq-all-5.5.1` 并同步改
+  `docker-compose.yml` 的 image tag；跟未发布分支用 `ROCKETMQ_BRANCH=develop`（仅限本地排查，
+  不要把 develop 钉回仓库）。
 
 ### 3. 启动（仅核心服务）
 
@@ -242,7 +245,7 @@ $SSH 'cd /opt/rocketmq/rocketmq && docker compose up -d nameserver broker-0 brok
 ```bash
 $SSH 'cd /opt/rocketmq/rocketmq && docker compose ps'
 $SSH 'cd /opt/rocketmq/rocketmq && \
-  docker compose exec -T nameserver sh bin/mqadmin clusterList -n nameserver:9876'
+  docker compose exec -T nameserver sh bin/mqadmin clusterList -n rmq-nameserver:9876'
 ```
 
 通过标准：clusterList 能看到 `rocketmq-studio` 集群下 `rocketmq-studio-0`、
@@ -251,7 +254,8 @@ $SSH 'cd /opt/rocketmq/rocketmq && \
 ### 5. 网络接入说明
 
 - **与 Studio 同机部署**：两边共用 `rocketmq_net` 网络，Studio server 容器直接用
-  `nameserver:9876` 接入（compose 默认 `STUDIO_ROCKETMQ_NAMESRV_ADDR=nameserver:9876`）。
+  `rmq-nameserver:9876` 接入（compose 默认 `STUDIO_ROCKETMQ_NAMESRV_ADDR=rmq-nameserver:9876`，
+  可用 `.env` 覆盖）。
 - **跨机访问**：`brokerIP1=broker-{0,1}` 仅容器网络内可达，宿主机/其他机器直连需改
   `conf/broker-{0,1}.conf` 为 `brokerIP1=<目标机器 IP>` 并重启 broker，同时放行
   9876、10909、10911、10912、20909、20911、20912、8080、8081。
@@ -277,8 +281,8 @@ producer / consumer 服务说明（容器名均带 `rmq-` 前缀）：
 
 | 服务 | 说明 |
 |------|------|
-| producer | 编译并运行 `clients/TraceProducer.java`，1 TPS 发送到 `StudioTest`（带 Key `studio-key-<n>`），`enableMsgTrace=true`，直连 `nameserver:9876` |
-| consumer | 编译并运行 `clients/TraceConsumer.java`，Push 消费 `StudioTest`，`enableMsgTrace=true`，直连 `nameserver:9876` |
+| producer | 编译并运行 `clients/TraceProducer.java`，1 TPS 发送到 `StudioTest`（带 Key `studio-key-<n>`），`enableMsgTrace=true`，直连 `rmq-nameserver:9876` |
+| consumer | 编译并运行 `clients/TraceConsumer.java`，Push 消费 `StudioTest`，`enableMsgTrace=true`，直连 `rmq-nameserver:9876` |
 
 producer / consumer 直接用运行镜像自带 JDK + `lib/*` 依赖现场编译，无需额外构建。
 
@@ -290,7 +294,7 @@ $SSH 'docker logs -f --tail 50 rmq-producer'
 
 # 消息轨迹已落盘（RMQ_SYS_TRACE_TOPIC 有数据即轨迹链路打通）
 $SSH 'cd /opt/rocketmq/rocketmq && docker compose exec -T broker-0 \
-  sh bin/mqadmin consumeMessage -n nameserver:9876 -t RMQ_SYS_TRACE_TOPIC -c 5'
+  sh bin/mqadmin consumeMessage -n rmq-nameserver:9876 -t RMQ_SYS_TRACE_TOPIC -c 5'
 ```
 
 验证通过标准：模式 B 的 clusterList 标准之外，producer 日志持续输出 `SEND_OK`；
@@ -385,9 +389,9 @@ proxy SLB（proxy 会把自己应答为 broker 地址）；nameserver SLB 适合
 
 | Service | namespace | 内网 IP | 端口 |
 |---------|-----------|---------|------|
-| rocketmq1-proxy-slb | rocketmq1 | 10.0.2.11 | 8080 remoting / 8081 gRPC |
-| rocketmq1-nameserver-slb | rocketmq1 | 10.0.1.31 | 9876 |
-| rocketmq2-nameserver-slb | rocketmq2 | 10.0.1.32 | 9876 |
+| rocketmq1-proxy-slb | rocketmq1 | `<kubectl get svc -n rocketmq1 查询>` | 8080 remoting / 8081 gRPC |
+| rocketmq1-nameserver-slb | rocketmq1 | `<kubectl get svc -n rocketmq1 查询>` | 9876 |
+| rocketmq2-nameserver-slb | rocketmq2 | `<kubectl get svc -n rocketmq2 查询>` | 9876 |
 
 ### 2. 创建四种类型的 topic
 
@@ -496,7 +500,7 @@ msgId / Key 可从 producer 日志获取：`send #16 SEND_OK <msgId> key=studio-
 ### 查看集群状态 clusterList
 
 ```bash
-docker compose exec nameserver sh bin/mqadmin clusterList -n nameserver:9876
+docker compose exec nameserver sh bin/mqadmin clusterList -n rmq-nameserver:9876
 ```
 
 输出每个 broker 的地址、版本、InTPS/OutTPS（测试集群稳态约 1.0，对应 1 TPS 收发）、
@@ -506,7 +510,7 @@ docker compose exec nameserver sh bin/mqadmin clusterList -n nameserver:9876
 
 ```bash
 docker compose exec nameserver sh bin/mqadmin queryMsgByUniqueKey \
-  -n nameserver:9876 -t StudioTest -i <msgId>
+  -n rmq-nameserver:9876 -t StudioTest -i <msgId>
 ```
 
 - `-i` 传客户端 msgId（即 UNIQ_KEY，producer 日志里那个）。
@@ -517,7 +521,7 @@ docker compose exec nameserver sh bin/mqadmin queryMsgByUniqueKey \
 
 ```bash
 docker compose exec nameserver sh bin/mqadmin queryMsgTraceById \
-  -n nameserver:9876 -i <msgId>
+  -n rmq-nameserver:9876 -i <msgId>
 ```
 
 - 从 `RMQ_SYS_TRACE_TOPIC` 检索该消息的轨迹：Pub（发送）与 Sub（消费）记录，
@@ -529,7 +533,7 @@ docker compose exec nameserver sh bin/mqadmin queryMsgTraceById \
 
 ```bash
 docker compose exec nameserver sh bin/mqadmin queryMsgByKey \
-  -n nameserver:9876 -t StudioTest -k studio-key-16
+  -n rmq-nameserver:9876 -t StudioTest -k studio-key-16
 ```
 
 - 依赖发送时 `msg.setKeys(...)` 建立的索引（测试集群 producer 已设置
@@ -598,5 +602,5 @@ docker compose exec nameserver sh bin/mqadmin queryMsgByKey \
 - **Maven 分发包下载慢**：`archive.apache.org` 国内常只有几 KB/s；改从
   `https://mirrors.aliyun.com/apache/maven/maven-3/<版本>/binaries/apache-maven-<版本>-bin.tar.gz`
   下载（阿里源实测 10MB/s+；如 3.9.16 即 `maven-3/3.9.16/binaries/apache-maven-3.9.16-bin.tar.gz`）。
-- **目标机已有同名镜像**（如上次部署遗留的 `apache-rocketmq:develop`、`mysql:8.0`）：
+- **目标机已有同名镜像**（如上次部署遗留的 `apache-rocketmq:5.5.0`、`mysql:8.0`）：
   可跳过构建直接 `docker compose up -d`，先 `docker images` 确认。

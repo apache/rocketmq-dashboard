@@ -57,6 +57,18 @@ describe('instanceService mock instances', () => {
     expect(fresh[0]).not.toBe(instances[0]);
   });
 
+  it('matches the API count availability contract when counts are omitted', async () => {
+    dataModeMock.isMockMode.mockReturnValue(true);
+
+    const instances = await listInstances({ withCounts: false });
+
+    expect(instances[0]).toMatchObject({
+      topicCount: 0,
+      consumerGroupCount: 0,
+      resourceCountsAvailable: false,
+    });
+  });
+
   it('filters mock instances with the same type and search semantics as the API', async () => {
     const byType = await listInstances({ type: 'DIRECT' });
     expect(byType.map((instance) => instance.id)).toEqual([1, 2]);
@@ -105,6 +117,20 @@ describe('instanceService mock instances', () => {
     expect(storedUpdated?.remark).toBe('updated');
   });
 
+  it('rejects an existing instance name without changing the mock store', async () => {
+    const before = await listInstances();
+    const existing = before[0];
+
+    await expect(
+      createInstance({ name: existing.name, type: 'DIRECT', endpoint: '127.0.0.1:9876' }),
+    ).rejects.toThrow(`Instance name already exists: ${existing.name}`);
+    await expect(
+      createInstance({ name: `  ${existing.name}  `, type: 'DIRECT', endpoint: '127.0.0.1:9876' }),
+    ).rejects.toThrow(`Instance name already exists: ${existing.name}`);
+
+    expect(await listInstances()).toEqual(before);
+  });
+
   it('rejects deleting missing mock instances', async () => {
     const before = await listInstances();
 
@@ -113,6 +139,34 @@ describe('instanceService mock instances', () => {
     );
 
     await expect(listInstances()).resolves.toEqual(before);
+  });
+
+  it('rejects the blank name and endpoint the API requires', async () => {
+    // The registration dialog's `required` rules do not reject whitespace, so both fields can
+    // arrive blank; InstanceService.createApacheInstance answers 400 for them (requireInstanceName
+    // -> "InstanceVO name is required", requireValidEndpoint -> "InstanceVO endpoint is required").
+    const before = await listInstances();
+
+    await expect(
+      createInstance({ name: '   ', type: 'DIRECT', endpoint: '10.0.1.90:9876' }),
+    ).rejects.toThrow('InstanceVO name is required');
+    await expect(
+      createInstance({ name: 'mock-blank-endpoint', type: 'DIRECT', endpoint: '  ' }),
+    ).rejects.toThrow('InstanceVO endpoint is required');
+
+    await expect(listInstances()).resolves.toEqual(before);
+  });
+
+  it('stores the trimmed name and endpoint the API stores', async () => {
+    const created = await createInstance({
+      name: '  mock-trimmed-create  ',
+      type: 'DIRECT',
+      endpoint: '  10.0.1.91:9876  ',
+      remark: 'trimmed',
+    });
+
+    expect(created.name).toBe('mock-trimmed-create');
+    expect(created.endpoint).toBe('10.0.1.91:9876');
   });
 
   it('returns provider-specific mock capabilities without sharing mutable arrays', async () => {

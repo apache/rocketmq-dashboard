@@ -1,9 +1,19 @@
 /*
-Licensed to the Apache Software Foundation (ASF) under one or more
-contributor license agreements.  See the NOTICE file distributed with
-this work for additional information regarding copyright ownership.
-The ASF licenses this file to You under the Apache License, Version 2.0.
-*/
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package org.apache.rocketmq.studio.ops.alert;
 
 import org.apache.rocketmq.studio.common.domain.enums.AlertLevel;
@@ -256,6 +266,34 @@ class NotificationOutboxServiceTest {
     }
 
     @Test
+    void dropsThePendingDeliveryWhenTheAlertWasAlreadyAcknowledgedTest() {
+        RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
+        AlertSilenceService silences = mock(AlertSilenceService.class);
+        AlertRepository alerts = mock(AlertRepository.class);
+        OperationAuditService audit = mock(OperationAuditService.class);
+        RmqAlertNotificationOutbox row = new RmqAlertNotificationOutbox();
+        row.setId(8L);
+        row.setAlertId(9L);
+        row.setChannel("dingtalk");
+        row.setStatus("SENDING");
+        row.setAttemptCount(0);
+        when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
+                .thenReturn(List.of(row));
+        when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
+        when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
+                .ruleId(4L).domain(AlertDomain.BUSINESS).instanceId("local").acknowledged(true).build()));
+
+        new NotificationOutboxService(mapper, mock(SettingsRepository.class), silences, alerts, audit).dispatch();
+
+        // The queued reminder for an acknowledged alert must never reach the operator's webhook.
+        verify(mapper).deleteById(8L);
+        verify(audit).record("DELIVER_ALERT_NOTIFICATION", "ALERT_NOTIFICATION", "8", null,
+                "alertId=9, channel=dingtalk", "SKIPPED", "alert acknowledged before delivery");
+        verify(mapper, never()).update(any(), any());
+    }
+
+    @Test
     void dispatchesDingTalkDeliveryAndMarksTheOutboxRowDeliveredTest() {
         RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
         SettingsRepository settings = mock(SettingsRepository.class);
@@ -467,6 +505,44 @@ class NotificationOutboxServiceTest {
     }
 
     @Test
+    void emailSubjectStaysOnOneLineForAMultiLineAlertTitleTest() {
+        RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
+        SettingsRepository settings = mock(SettingsRepository.class);
+        AlertRepository alerts = mock(AlertRepository.class);
+        OperationAuditService audit = mock(OperationAuditService.class);
+        JavaMailSender mailSender = mock(JavaMailSender.class);
+        RmqAlertNotificationOutbox row = new RmqAlertNotificationOutbox();
+        row.setId(20L);
+        row.setAlertId(9L);
+        row.setChannel("email");
+        row.setStatus("PENDING");
+        row.setAttemptCount(0);
+        when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
+                .thenReturn(List.of(row));
+        when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
+        when(mapper.update(any(), any())).thenReturn(1);
+        // The alert title is the rule's name verbatim (NativeAlertProcessor), and no rule-name
+        // constraint keeps it to one line, so a REST caller can store a name with a line break.
+        when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
+                .level(AlertLevel.warning).title("High lag\nBcc: attacker@example.com")
+                .description("high").instanceId("local").build()));
+        when(settings.loadGeneralSettings()).thenReturn(GeneralSettingsVO.builder()
+                .emailRecipients("ops@example.com").build());
+
+        new NotificationOutboxService(mapper, settings, mock(AlertSilenceService.class), alerts, audit,
+                new RestTemplate(), () -> mailSender).dispatch();
+
+        // A message subject is one header line. Keeping the line break makes MimeMessage write
+        // "Subject: [RocketMQ Studio] High lag\r\n Bcc: attacker@example.com", so the rest of the
+        // rule name lands in the header as a folded continuation instead of the subject text.
+        verify(mailSender).send(argThat((SimpleMailMessage message) -> message.getSubject() != null
+                && !message.getSubject().contains("\n")
+                && !message.getSubject().contains("\r")
+                && message.getSubject().startsWith("[RocketMQ Studio] High lag")));
+    }
+
+    @Test
     void dispatchesEmailWithQuotedDisplayNameRecipientsTest() {
         RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
         SettingsRepository settings = mock(SettingsRepository.class);
@@ -654,6 +730,27 @@ class NotificationOutboxServiceTest {
                 mock(SettingsRepository.class), mock(AlertSilenceService.class), mock(AlertRepository.class),
                 mock(OperationAuditService.class)).retryFailedDeliveries(List.of(8L, 9L, 8L));
 
+        assertThat(result.getSucceededIds()).containsExactly(8L);
+        assertThat(result.getFailures()).containsKey(9L);
+    }
+
+    @Test
+    void bulkRetryKeepsTheOutcomeOfEarlierDeliveriesWhenALaterOneFailsUnexpectedlyTest() {
+        RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
+        RmqAlertNotificationOutbox failed = new RmqAlertNotificationOutbox();
+        failed.setId(8L);
+        failed.setStatus(NotificationOutboxStatus.FAILED.name());
+        when(mapper.selectById(8L)).thenReturn(failed);
+        when(mapper.update(org.mockito.ArgumentMatchers.isNull(), any(UpdateWrapper.class))).thenReturn(1);
+        when(mapper.selectById(9L))
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("db down"));
+
+        NotificationDeliveryBulkRetryResult result = new NotificationOutboxService(mapper,
+                mock(SettingsRepository.class), mock(AlertSilenceService.class), mock(AlertRepository.class),
+                mock(OperationAuditService.class)).retryFailedDeliveries(List.of(8L, 9L));
+
+        // Delivery 8 was already committed as PENDING; a database failure on 9 must not turn the
+        // whole request into an error that hides that.
         assertThat(result.getSucceededIds()).containsExactly(8L);
         assertThat(result.getFailures()).containsKey(9L);
     }

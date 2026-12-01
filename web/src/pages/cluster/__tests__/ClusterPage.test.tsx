@@ -24,6 +24,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import type {
   BrokerConfigDiffResult,
   ClusterConfigPreviewResult,
+  ClusterConfigUpdateResult,
   ClusterInfo,
   ClusterProbeResult,
   NameServerConfigDiffResult,
@@ -150,8 +151,6 @@ const buildCluster = ({
     brokerPermission: 6,
     deleteWhen: '04',
   },
-  topicCount: 10,
-  groupCount: 5,
   tpsHistory: [tpsIn],
 });
 
@@ -369,6 +368,25 @@ describe('Cluster page', () => {
     );
   }, 10000);
 
+  it('reports registry data that could not be loaded instead of showing empty tabs', async () => {
+    clusterServiceMocks.listRegistryClusters.mockRejectedValueOnce(new Error('offline'));
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders(<ClusterPage />);
+
+    // The registry list feeds the Broker, Proxy and NameServer registry tabs, so clearing it
+    // would read as "this deployment has registered nothing".
+    expect(await screen.findByText('获取数据失败')).toBeInTheDocument();
+    // The instance list stood up, so this banner can only come from the registry loads.
+    expect(clusterServiceMocks.listClusters).toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: /重\s*试/ }));
+
+    await waitFor(() => expect(clusterServiceMocks.listRegistryClusters).toHaveBeenCalledTimes(2));
+    await waitFor(() => {
+      expect(screen.queryByText('获取数据失败')).not.toBeInTheDocument();
+    });
+  });
+
   it('opens proxy detail dialog from the proxy table', async () => {
     const user = userEvent.setup({ pointerEventsCheck: 0 });
     renderWithProviders(<ClusterPage />);
@@ -384,6 +402,73 @@ describe('Cluster page', () => {
     expect(within(dialog).getByText('1,842')).toBeInTheDocument();
     expect(within(dialog).getByText('8081')).toBeInTheDocument();
     expect(within(dialog).getByText('8080')).toBeInTheDocument();
+  });
+
+  it('reports a failed proxy restart instead of staying silent', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders(<ClusterPage />);
+
+    await user.click(screen.getByRole('tab', { name: /Proxy 管理/ }));
+    const proxyRow = await screen.findByRole('row', { name: /10\.101\.2\.21:8081/ });
+    clusterServiceMocks.restartProxy.mockRejectedValueOnce(new Error('proxy unreachable'));
+    await user.click(within(proxyRow).getByRole('button', { name: /重\s*启/ }));
+
+    await user.click(await screen.findByRole('button', { name: /确\s*认/ }));
+    // A rejected onOk is dropped by antd's confirm wrapper: without a catch the operator gets
+    // no outcome at all — no toast, and the dialog never signals what happened.
+    expect(await screen.findByText(/重启 Proxy "10\.101\.2\.21:8081" 失败/)).toBeInTheDocument();
+    expect(screen.queryByText(/Proxy 重启已提交/)).not.toBeInTheDocument();
+    expect(clusterServiceMocks.restartProxy).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a failed broker runtime-stats read as unavailable instead of 0% and 0 TPS', async () => {
+    const cluster = buildCluster();
+    clusterServiceMocks.listRegistryClusters.mockResolvedValue([
+      {
+        ...cluster,
+        brokers: [
+          {
+            ...cluster.brokers[0],
+            // The shape RocketMQClusterProvider leaves behind when the stats read fails.
+            runtimeStatsAvailable: false,
+            diskUsage: 0,
+            tpsIn: 0,
+            tpsOut: 0,
+          },
+          // A second, measured broker: without one the order assertions below could never fail.
+          {
+            ...cluster.brokers[1],
+            runtimeStatsAvailable: true,
+            diskUsage: 42,
+            tpsIn: 950_000,
+            tpsOut: 12_345,
+          },
+        ],
+      },
+    ]);
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders(<ClusterPage />);
+
+    const brokerRow = await screen.findByRole('row', { name: /10\.101\.2\.11:10911/ });
+    expect(within(brokerRow).queryByText('0%')).not.toBeInTheDocument();
+    expect(within(brokerRow).getAllByText('不可用')).toHaveLength(3);
+    const measuredRow = screen.getByRole('row', { name: /10\.101\.2\.12:10911/ });
+    expect(within(measuredRow).getByText('950,000')).toBeInTheDocument();
+    expect(within(measuredRow).queryByText('不可用')).not.toBeInTheDocument();
+
+    const tpsInHeader = screen.getAllByText('TPS In')[0];
+    const brokerRowOrder = () =>
+      Array.from(document.querySelectorAll('tbody tr')).map((row) => row.textContent ?? '');
+    const unmeasuredIndex = () =>
+      brokerRowOrder().findIndex((text) => text.includes('10.101.2.11:10911'));
+    const measuredIndex = () =>
+      brokerRowOrder().findIndex((text) => text.includes('10.101.2.12:10911'));
+
+    // Neither direction may promote the unmeasured broker above the measured one.
+    await user.click(tpsInHeader);
+    expect(measuredIndex()).toBeLessThan(unmeasuredIndex());
+    await user.click(tpsInHeader);
+    expect(measuredIndex()).toBeLessThan(unmeasuredIndex());
   });
 
   it('centers the broker status column', async () => {
@@ -427,6 +512,78 @@ describe('Cluster page', () => {
     expect(within(dialog).getByText('10.101.2.11:10911')).toBeInTheDocument();
     expect(within(dialog).getByText('defaultTopicQueueNums=16')).toBeInTheDocument();
     expect(within(dialog).getByRole('row', { name: /写队列数/ })).toHaveTextContent('16');
+  });
+
+  it('submits a broker config update once per confirmation', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const pendingUpdate = deferred<ClusterConfigUpdateResult>();
+    clusterServiceMocks.updateClusterConfig.mockReset().mockReturnValue(pendingUpdate.promise);
+    renderWithProviders(<ClusterPage />);
+
+    const brokerRow = await screen.findByRole('row', { name: /10\.101\.2\.11:10911/ });
+    await user.click(within(brokerRow).getByRole('button', { name: /^配\s*置$/ }));
+    const dialog = await screen.findByRole('dialog', { name: /配置 - rocketmq-prod/ });
+    const retentionInput = within(dialog).getByLabelText('文件保留时长 (小时)');
+    await user.clear(retentionInput);
+    await user.type(retentionInput, '96');
+
+    const confirmButton = within(dialog).getByRole('button', { name: /^OK$/ });
+    fireEvent.click(confirmButton);
+    // The dialog must lock with the first click: `configSubmitting` alone flips only after
+    // validateFields resolves and React re-renders, so a second confirmation in that window
+    // would put the same broker-config write on the wire twice.
+    expect(confirmButton).toHaveClass('ant-btn-loading');
+    fireEvent.click(confirmButton);
+
+    await waitFor(() => expect(clusterServiceMocks.updateClusterConfig).toHaveBeenCalledTimes(1));
+    expect(clusterServiceMocks.updateClusterConfig).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pendingUpdate.resolve({
+        cluster: buildCluster(),
+        status: 'SUCCESS',
+        successfulBrokers: buildCluster().brokers.map((broker) => broker.addr),
+        failedBrokers: [],
+      });
+      await pendingUpdate.promise;
+    });
+  });
+
+  it('keeps the config preview button inert while an update is in flight', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const pendingUpdate = deferred<ClusterConfigUpdateResult>();
+    clusterServiceMocks.updateClusterConfig.mockReset().mockReturnValue(pendingUpdate.promise);
+    renderWithProviders(<ClusterPage />);
+
+    const brokerRow = await screen.findByRole('row', { name: /10\.101\.2\.11:10911/ });
+    await user.click(within(brokerRow).getByRole('button', { name: /^配\s*置$/ }));
+    const dialog = await screen.findByRole('dialog', { name: /配置 - rocketmq-prod/ });
+    const retentionInput = within(dialog).getByLabelText('文件保留时长 (小时)');
+    await user.clear(retentionInput);
+    await user.type(retentionInput, '96');
+    const previewButton = within(dialog).getByRole('button', { name: /预\s*览/ });
+
+    // Positive control: the preview runs while no write is in flight.
+    await user.click(previewButton);
+    await waitFor(() => expect(clusterServiceMocks.previewClusterConfig).toHaveBeenCalledTimes(1));
+
+    // A write in flight means a preview response would describe the cluster mid-write, so the
+    // preview button must not start another read while the update is on the wire.
+    fireEvent.click(within(dialog).getByRole('button', { name: /^OK$/ }));
+    await waitFor(() => expect(clusterServiceMocks.updateClusterConfig).toHaveBeenCalledTimes(1));
+    fireEvent.click(previewButton);
+    await act(async () => {});
+    expect(clusterServiceMocks.previewClusterConfig).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pendingUpdate.resolve({
+        cluster: buildCluster(),
+        status: 'SUCCESS',
+        successfulBrokers: buildCluster().brokers.map((broker) => broker.addr),
+        failedBrokers: [],
+      });
+      await pendingUpdate.promise;
+    });
   });
 
   it('preservesUntouchedMessageSizeBytesInPreviewAndSaveTest', async () => {
@@ -854,6 +1011,118 @@ describe('Cluster page', () => {
     expect(
       within(dialog).getByText((content) => content.includes('rocketmq1-nameserver-1:9876: 12')),
     ).toBeInTheDocument();
+  });
+
+  it('scopes a registry row to its own NameServer when another entry serves the same broker cluster name', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    instanceServiceMocks.listInstances.mockResolvedValue([
+      {
+        id: 10,
+        name: 'instance-edge',
+        endpoint: 'edge-ns:9876',
+        type: 'DIRECT',
+        vendor: 'APACHE',
+        remark: '',
+        topicCount: 0,
+        consumerGroupCount: 0,
+        gmtCreate: '',
+        gmtModified: '',
+      },
+      {
+        id: 11,
+        name: 'instance-prod',
+        endpoint: 'prod-ns:9876',
+        type: 'DIRECT',
+        vendor: 'APACHE',
+        remark: '',
+        topicCount: 0,
+        consumerGroupCount: 0,
+        gmtCreate: '',
+        gmtModified: '',
+      },
+    ]);
+    // Both entries are backed by a broker cluster named `DefaultCluster` (the RocketMQ default)
+    // and the older entry comes first, which mirrors the server: ClusterService probes the
+    // registry in id order and overwrites each probe with name = entry name and
+    // nsClusterName = the broker cluster name discovered behind that entry's NameServer.
+    clusterServiceMocks.listRegistryClusters.mockResolvedValue([
+      {
+        ...buildCluster(),
+        id: 'DefaultCluster',
+        name: 'k8s-edge',
+        nsClusterName: 'DefaultCluster',
+        endpoint: 'edge-ns:9876',
+        nameServers: [{ addr: 'edge-ns:9876', status: 'healthy' }],
+      },
+      {
+        ...buildCluster(),
+        id: 'DefaultCluster',
+        name: 'DefaultCluster',
+        nsClusterName: 'DefaultCluster',
+        endpoint: 'prod-ns:9876',
+        nameServers: [{ addr: 'prod-ns:9876', status: 'healthy' }],
+      },
+    ]);
+    clusterServiceMocks.listNameserverRegistry.mockResolvedValue([
+      {
+        id: 1,
+        name: 'k8s-edge',
+        namesrvAddr: 'edge-ns:9876',
+        k8sNamespace: 'edge',
+        k8sId: 'ack-edge',
+        status: 'healthy',
+        description: null,
+        gmtCreate: '2026-08-17 19:15:37',
+        gmtModified: '2026-08-17 19:15:37',
+      },
+      {
+        id: 2,
+        name: 'DefaultCluster',
+        namesrvAddr: 'prod-ns:9876',
+        k8sNamespace: 'prod',
+        k8sId: 'ack-prod',
+        status: 'healthy',
+        description: null,
+        gmtCreate: '2026-08-17 19:15:37',
+        gmtModified: '2026-08-17 19:15:37',
+      },
+    ]);
+    clusterServiceMocks.getNameServerConfigDiff.mockImplementation(
+      async (_clusterId: string, instanceId?: string) => ({
+        cluster: 'DefaultCluster',
+        complete: true,
+        driftDetected: false,
+        nodeCount: 1,
+        reachableNodeCount: 1,
+        comparedKeys: ['serverWorkerThreads'],
+        nodes: [
+          {
+            address: instanceId === 'instance-prod' ? 'prod-ns:9876' : 'edge-ns:9876',
+            reachable: true,
+          },
+        ],
+        differences: [],
+      }),
+    );
+    renderWithProviders(<ClusterPage />);
+
+    await user.click(screen.getByRole('tab', { name: /NameServer 管理/ }));
+    const row = await screen.findByRole('row', { name: /prod-ns:9876/ });
+    await user.click(within(row).getByRole('button', { name: /配置差异/ }));
+
+    // The row must ask for the NameServer it names, not for the older entry whose NameServer
+    // happens to serve a broker cluster with the same name.
+    await waitFor(() =>
+      expect(clusterServiceMocks.getNameServerConfigDiff).toHaveBeenCalledWith(
+        'DefaultCluster',
+        'instance-prod',
+      ),
+    );
+    const dialog = await screen.findByRole('dialog', {
+      name: /NameServer 配置差异 - DefaultCluster/,
+    });
+    expect(within(dialog).getByText('prod-ns:9876')).toBeInTheDocument();
+    expect(within(dialog).queryByText('edge-ns:9876')).not.toBeInTheDocument();
   });
 
   it('omits instanceId for NameServer config drift when no instance owns the registry cluster', async () => {
@@ -1673,5 +1942,31 @@ describe('Cluster page', () => {
     expect(clusterServiceMocks.createNameserverRegistry).toHaveBeenLastCalledWith(
       expect.objectContaining({ name: 'rocketmq9', namesrvAddr: 'rocketmq9-nameserver:9876' }),
     );
+  });
+
+  it('warnsThatAFlushDiskChangeOnlyAppliesAfterABrokerRestartTest', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders(<ClusterPage />);
+
+    const brokerRow = await screen.findByRole('row', { name: /10\.101\.2\.11:10911/ });
+    await user.click(within(brokerRow).getByRole('button', { name: /^配\s*置$/ }));
+    const dialog = await screen.findByRole('dialog', { name: /配置 - rocketmq-prod/ });
+
+    // The fixture Broker runs SYNC_FLUSH, so the warning must stay hidden until the mode changes.
+    expect(within(dialog).queryByText(/需要重启 Broker/)).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole('radio', { name: '异步刷盘' }));
+    expect(within(dialog).getByText(/需要重启 Broker/)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: /OK|确\s*定/ }));
+    // The write is gated behind a second confirmation that names the change.
+    expect(clusterServiceMocks.updateClusterConfig).not.toHaveBeenCalled();
+    const confirm = await waitFor(() => {
+      const nodes = Array.from(document.querySelectorAll('.ant-modal-confirm')) as HTMLElement[];
+      if (nodes.length === 0) throw new Error('restart confirmation not rendered');
+      return nodes[nodes.length - 1];
+    });
+    expect(within(confirm).getByText(/SYNC_FLUSH → ASYNC_FLUSH/)).toBeInTheDocument();
+    await user.click(within(confirm).getByRole('button', { name: /OK|确\s*定/ }));
+    await waitFor(() => expect(clusterServiceMocks.updateClusterConfig).toHaveBeenCalledTimes(1));
   });
 });

@@ -20,6 +20,7 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -43,6 +44,11 @@ public class GeneralSettingsUpdateDTO {
     @Min(5)
     @Max(1440)
     private Integer sessionTimeout;
+    // Optional so clients written before the field existed keep their stored value;
+    // 0 disables the idle deadline. Values below the server minimum are raised to it.
+    @Min(0)
+    @Max(1440)
+    private Integer sessionIdleTimeout;
     @NotNull
     private Boolean requireLogin;
     @NotBlank
@@ -52,6 +58,9 @@ public class GeneralSettingsUpdateDTO {
     private String apiKey;
     private boolean clearApiKey;
     @NotBlank
+    // rmq_ai_conversation.model and rmq_ai_run.model are VARCHAR(128) and store this id verbatim
+    // (AiMessageDTO bounds the per-run override to the same length).
+    @Size(max = 128, message = "model must not exceed 128 characters")
     private String model;
     @NotNull
     private String baseUrl;
@@ -74,6 +83,7 @@ public class GeneralSettingsUpdateDTO {
                 .desktopNotify(desktopNotify)
                 .notifySound(notifySound)
                 .sessionTimeout(sessionTimeout)
+                .sessionIdleTimeout(sessionIdleTimeout)
                 .requireLogin(requireLogin)
                 .llmProvider(llmProvider)
                 .llmEngine(llmEngine)

@@ -61,10 +61,11 @@ public class AclController {
             @RequestParam(required = false) String resource,
             @RequestParam(required = false) String scope,
             @RequestParam(required = false) String decision,
+            @RequestParam(required = false) String aclVersion,
             @RequestParam(required = false) String instanceId,
             @RequestParam(defaultValue = "1") Integer page,
             @RequestParam(defaultValue = "20") Integer pageSize) {
-        return Result.ok(aclService.listRules(principal, resource, scope, decision,
+        return Result.ok(aclService.listRules(principal, resource, scope, decision, aclVersion,
                 instanceId, page, pageSize));
     }
 
@@ -88,8 +89,11 @@ public class AclController {
 
     @GetMapping("/users")
     public Result<List<AclUserVO>> listUsers(
-            @RequestParam(required = false) String instanceId) {
-        return Result.ok(aclService.listUsers(instanceId));
+            @RequestParam(required = false) String instanceId,
+            @RequestParam(required = false) String keyword) {
+        return Result.ok(keyword == null || keyword.isBlank()
+                ? aclService.listUsers(instanceId)
+                : aclService.listUsers(instanceId, keyword));
     }
 
     @GetMapping("/users/page")

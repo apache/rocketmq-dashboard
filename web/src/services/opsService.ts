@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import {
   exportAuditLogs as exportAuditLogsApi,
   fetchAuditFilterOptions,
@@ -46,6 +63,16 @@ const alertRulesState: Record<AlertRuleDomain, AlertRule[]> = {
 };
 let alertSilencesState: AlertSilence[] = [];
 
+// Mock alert-rule ids must stay unique even when several rules are created or
+// imported within the same millisecond, so each id is one past the largest
+// id currently in use (never below the clock).
+function nextAlertRuleId(): number {
+  const existingIds = [...alertRulesState.CLUSTER, ...alertRulesState.BUSINESS].map(
+    (rule) => rule.id,
+  );
+  return Math.max(Date.now(), ...existingIds) + 1;
+}
+
 function copyAlertRule(rule: AlertRule): AlertRule {
   return {
     ...rule,
@@ -71,6 +98,7 @@ function distinctSorted(values: Array<string | null | undefined>): string[] {
 
 function getMockAuditFilterOptions(): AuditFilterOptions {
   return {
+    operators: distinctSorted(auditRecordsState.map((record) => record.operator)),
     operationTypes: distinctSorted(auditRecordsState.map((record) => record.operationType)),
     resourceTypes: distinctSorted(auditRecordsState.map((record) => record.resourceType)),
     clusterIds: distinctSorted(auditRecordsState.map((record) => record.clusterId)),
@@ -89,6 +117,7 @@ function filterAuditRecords(params: AuditFilter): AuditRecord[] {
     ) {
       return false;
     }
+    if (params.operator && record.operator !== params.operator) return false;
     if (params.operationType && record.operationType !== params.operationType) return false;
     if (params.resourceType && record.resourceType !== params.resourceType) return false;
     if (params.target && record.target !== params.target) return false;
@@ -177,7 +206,7 @@ export async function importAlertRulesTransfer(
   domain: AlertRuleDomain = 'CLUSTER',
 ): Promise<AlertRule[]> {
   if (!isMockMode()) return opsApi.importAlertRulesTransfer(data, domain);
-  const startId = Date.now();
+  const startId = nextAlertRuleId();
   const imported = data.rules.map((rule, index) => ({
     ...copyAlertRule(rule as AlertRule),
     id: startId + index,
@@ -236,13 +265,60 @@ export async function listNativeAlertMetrics(
   return opsApi.listNativeAlertMetrics(instanceId, domain);
 }
 
+// Mirror of the server's AlertRuleSemanticFingerprint for the fields this model keeps.
+// AlertService#rejectDuplicateSemanticRule answers 409 when a second rule carries the same
+// evaluation fingerprint, so a different display name does not make a rule distinct. The server's
+// brokerName and clusterName are absent from this model and normalize to an empty string there as
+// well.
+const RATIO_ALERT_METRICS = new Set([
+  'broker.disk.usage_ratio',
+  'broker.jvm.heap.usage_ratio',
+  'broker.send_queue.usage_ratio',
+]);
+
+function normalizeAlertField(value: string | null | undefined): string {
+  return (value ?? '').trim();
+}
+
+// The server prints the normalized threshold with
+// BigDecimal.valueOf(threshold).stripTrailingZeros().toPlainString(); String() keeps the same
+// digits for the thresholds a rule uses.
+function normalizedAlertThreshold(rule: AlertRule): string {
+  const threshold =
+    rule.thresholdUnit === '%' && RATIO_ALERT_METRICS.has(normalizeAlertField(rule.metric))
+      ? rule.threshold / 100
+      : rule.threshold;
+  return String(threshold);
+}
+
+function alertRuleSemanticKey(domain: AlertRuleDomain, rule: AlertRule): string {
+  return JSON.stringify([
+    domain,
+    normalizeAlertField(rule.instanceId),
+    normalizeAlertField(rule.metric),
+    normalizeAlertField(rule.operator).toUpperCase(),
+    normalizedAlertThreshold(rule),
+    normalizeAlertField(rule.duration).toLowerCase(),
+    (normalizeAlertField(rule.aggregation) || 'LAST').toUpperCase(),
+    Math.max(0, rule.windowSeconds ?? 0),
+    normalizeAlertField(rule.consumerGroup),
+    normalizeAlertField(rule.topic),
+    Math.max(1, rule.consecutiveSamples ?? 1),
+  ]);
+}
+
+function duplicateAlertRuleError(existing: AlertRule): Error {
+  const suffix = normalizeAlertField(existing.name) ? `: ${existing.name}` : '';
+  return new Error(`An alert rule with the same evaluation conditions already exists${suffix}`);
+}
+
 export async function createAlertRule(
   data: Partial<AlertRule>,
   domain: AlertRuleDomain = 'CLUSTER',
 ): Promise<AlertRule> {
   if (isMockMode()) {
     const rule: AlertRule = {
-      id: Date.now(),
+      id: nextAlertRuleId(),
       name: '',
       metric: '',
       operator: '>',
@@ -255,6 +331,10 @@ export async function createAlertRule(
       ...data,
       channels: [...(data.channels ?? [])],
     };
+    const duplicate = alertRulesState[domain].find(
+      (existing) => alertRuleSemanticKey(domain, existing) === alertRuleSemanticKey(domain, rule),
+    );
+    if (duplicate) throw duplicateAlertRuleError(duplicate);
     alertRulesState[domain].push(rule);
     return copyAlertRule(rule);
   }
@@ -295,7 +375,8 @@ export async function deleteAlertRule(
 ): Promise<void> {
   if (isMockMode()) {
     const idx = alertRulesState[domain].findIndex((rule) => rule.id === id);
-    if (idx >= 0) alertRulesState[domain].splice(idx, 1);
+    if (idx < 0) throw new Error(`Alert rule not found: ${id}`);
+    alertRulesState[domain].splice(idx, 1);
     return;
   }
   return opsApi.deleteAlertRule(id, domain);
@@ -476,6 +557,21 @@ export async function listAlertSilencesPage(
 
 export async function createAlertSilence(data: CreateAlertSilence): Promise<AlertSilence> {
   if (!isMockMode()) return opsApi.createAlertSilence(data);
+  // Match AlertSilenceService.create: the end must be strictly after the start, and a
+  // rejected request must not mutate the Mock inventory.
+  if (!(new Date(data.endsAt).getTime() > new Date(data.startsAt).getTime())) {
+    throw new Error('Silence end time must be after start time');
+  }
+  // Same service, recurring branch: a recurring silence carries the end of its recurrence, and
+  // that end must not precede the first window's end.
+  if (data.recurrence && data.recurrence !== 'ONCE') {
+    if (!data.recurrenceUntil) {
+      throw new Error('Recurrence end time is required for recurring silences');
+    }
+    if (new Date(data.recurrenceUntil).getTime() < new Date(data.endsAt).getTime()) {
+      throw new Error('Recurrence end time must not be before the first window ends');
+    }
+  }
   const silence = { ...data, id: Date.now(), createdBy: 'admin' } as AlertSilence;
   alertSilencesState = [silence, ...alertSilencesState];
   return silence;
@@ -483,6 +579,11 @@ export async function createAlertSilence(data: CreateAlertSilence): Promise<Aler
 
 export async function deleteAlertSilence(id: number): Promise<void> {
   if (!isMockMode()) return opsApi.deleteAlertSilence(id);
+  if (!alertSilencesState.some((silence) => silence.id === id)) {
+    // The endpoint answers 404 "Alert silence not found: <id>" (AlertSilenceService.delete);
+    // ending a maintenance window the store does not have must not read as a success.
+    throw new Error(`Alert silence not found: ${id}`);
+  }
   alertSilencesState = alertSilencesState.filter((silence) => silence.id !== id);
 }
 

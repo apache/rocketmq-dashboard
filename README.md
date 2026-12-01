@@ -72,7 +72,9 @@ docker compose -f deploy/rocketmq/docker-compose.yml up -d
 ```
 
 Confirm it is healthy with `docker compose -f deploy/rocketmq/docker-compose.yml ps`. Studio reaches
-the cluster at `nameserver:9876` over the shared network (the backend default).
+the cluster over the shared network at the NameServer container's unique name,
+`rmq-nameserver:9876` (`deploy/docker-compose.yml` sets it; a bare `nameserver` service name can
+resolve to another stack's container on that network).
 
 **RocketMQ ports:** NameServer 9876, Broker 10911, Proxy Remoting 8080, Proxy gRPC 8081
 
@@ -116,6 +118,11 @@ remaining CSV; blank rows and newlines inside quoted cells do not count as
 additional records. This record limit does not impose a file-byte or cell-size
 limit: the browser still reads the selected file before parsing it.
 
+Metrics Explorer CSV exports retain the raw epoch and value of each accepted scalar
+or histogram sample. If a finite timestamp is outside JavaScript Date's representable
+range, its `Timestamp ISO` cell is empty; the raw sample and other rows remain in the
+export.
+
 ## AI Assistant
 
 Studio **hosts** a general-purpose agent CLI — Claude Code or Qoder, plus a plain OpenAI-compatible
@@ -125,11 +132,16 @@ calls back into Studio's own MCP endpoint. The same signed, instance-scoped, ris
 therefore serves the hosted agent, a developer typing `rmqctl topic list`, and any external agent
 pointed at the output of `rmqctl mcp config`. See
 [docs/ai-agent-architecture.md](docs/ai-agent-architecture.md) for the design and its trade-offs.
+For source builds, access contexts, read-only commands, and external MCP clients, see the
+[standalone rmqctl guide](rmqctl/README.md).
 
 Standalone CLI commands support `--output table`, `json`, and `yaml`. Table cells
 show ASCII control characters as visible escapes (`\t`, `\n`, `\r`, or `\xNN`)
 so a context name, header, or returned value cannot split a row or send terminal
 control sequences. Stored values and JSON/YAML output keep the original content.
+Plain CLI error diagnostics and MCP stdio stderr keep the existing CR/LF/TAB
+flattening and display other ASCII controls as `\xNN`. This display escaping does
+not change the decoded values in JSON/YAML errors or MCP error frames.
 
 - **Conversations persist server-side** and are browsable from the history drawer. Reloading or
   reconnecting replays exactly what the live stream rendered, because both paths reduce to the same
@@ -160,7 +172,7 @@ the conversation re-attaches to it. All AI-related environment variables are doc
 
 ## Development Guidelines
 
-- **Branches** — `rocketmq-studio` is the development trunk: base your branches and pull requests on it. `master_archive` keeps the legacy dashboard history and is not used for development. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow
+- **Branches** — `master` is the development trunk: base your branches and pull requests on it. `master_archive` keeps the legacy dashboard history and is not used for development. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow
 - **Code Style** — ESLint + Prettier for frontend, Husky pre-commit hook for auto-check
 - **Commit Format** — Conventional Commits (`feat:` / `fix:` / `refactor:` / `chore:` / `docs:` / `perf:`)
 - **Architecture Tests** — `mvn test` runs ArchUnit hexagonal architecture constraint checks

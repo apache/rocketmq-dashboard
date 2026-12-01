@@ -42,6 +42,7 @@ import {
   Col,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import type { SortOrder } from 'antd/es/table/interface';
 import {
   ReloadOutlined,
   SettingOutlined,
@@ -167,8 +168,13 @@ const ClusterPage = () => {
   const [configModalOpen, setConfigModalOpen] = useState(false);
   const [selectedCluster, setSelectedCluster] = useState<ClusterInfo | null>(null);
   const [configPreview, setConfigPreview] = useState<ClusterConfigPreviewResult | null>(null);
+  /** The flush mode the Broker actually runs with when the config modal opens. */
+  const [initialFlushDisk, setInitialFlushDisk] = useState<string | null>(null);
   const [configPreviewLoading, setConfigPreviewLoading] = useState(false);
   const [configSubmitting, setConfigSubmitting] = useState(false);
+  // Synchronous lock: the OK button's spinner only renders after React re-renders, so a second
+  // confirmation click inside the validateFields await would start a duplicate write.
+  const configSubmittingRef = useRef(false);
   const [nsRegistry, setNsRegistry] = useState<NameserverRegistryEntry[]>([]);
   const [selectedProxy, setSelectedProxy] = useState<ProxyDetail | null>(null);
   const [nsConfigDiffState, setNsConfigDiffState] = useState<{
@@ -198,11 +204,23 @@ const ClusterPage = () => {
     result: null,
   });
   const [configForm] = Form.useForm();
+  const flushDiskValue = Form.useWatch('flushDiskType', configForm);
+  const flushDiskChanged =
+    initialFlushDisk !== null &&
+    flushDiskValue !== undefined &&
+    flushDiskValue !== initialFlushDisk;
 
   const [k8sIdOptions, setK8sIdOptions] = useState<string[]>([]);
 
   const [registryClusters, setRegistryClusters] = useState<ClusterInfo[]>([]);
   const [registryLoading, setRegistryLoading] = useState(true);
+  // The registry lists feed the Broker, Proxy and NameServer registry tabs, and the certificate
+  // list feeds the registry form's K8s ID field. A failure there used to be cleared into an empty
+  // list, which those views render as "this deployment has registered nothing".
+  const [registryClustersLoadFailed, setRegistryClustersLoadFailed] = useState(false);
+  const [nsRegistryLoadFailed, setNsRegistryLoadFailed] = useState(false);
+  const [k8sIdOptionsLoadFailed, setK8sIdOptionsLoadFailed] = useState(false);
+  const [registryReloadNonce, setRegistryReloadNonce] = useState(0);
   const nsRegistryRequest = useRequestGeneration();
   const registryClustersRequest = useRequestGeneration();
   const k8sCertsRequest = useRequestGeneration();
@@ -220,10 +238,12 @@ const ClusterPage = () => {
       const nextClusters = await listRegistryClusters();
       if (registryClustersRequest.isCurrent(requestId)) {
         setRegistryClusters(nextClusters);
+        setRegistryClustersLoadFailed(false);
       }
     } catch {
       if (registryClustersRequest.isCurrent(requestId)) {
         setRegistryClusters([]);
+        setRegistryClustersLoadFailed(true);
       }
     } finally {
       if (registryClustersRequest.isCurrent(requestId)) {
@@ -234,21 +254,27 @@ const ClusterPage = () => {
 
   useEffect(() => {
     void Promise.resolve().then(loadRegistryClusters);
-  }, [loadRegistryClusters]);
+  }, [loadRegistryClusters, registryReloadNonce]);
 
   const loadNsRegistry = useCallback(async () => {
     const requestId = nsRegistryRequest.begin();
     try {
       const entries = await listNameserverRegistry();
-      if (nsRegistryRequest.isCurrent(requestId)) setNsRegistry(entries);
+      if (nsRegistryRequest.isCurrent(requestId)) {
+        setNsRegistry(entries);
+        setNsRegistryLoadFailed(false);
+      }
     } catch {
-      if (nsRegistryRequest.isCurrent(requestId)) setNsRegistry([]);
+      if (nsRegistryRequest.isCurrent(requestId)) {
+        setNsRegistry([]);
+        setNsRegistryLoadFailed(true);
+      }
     }
   }, [nsRegistryRequest]);
 
   useEffect(() => {
     void Promise.resolve().then(loadNsRegistry);
-  }, [loadNsRegistry]);
+  }, [loadNsRegistry, registryReloadNonce]);
 
   useEffect(() => {
     const requestId = k8sCertsRequest.begin();
@@ -256,12 +282,16 @@ const ClusterPage = () => {
       .then((certs) => {
         if (k8sCertsRequest.isCurrent(requestId)) {
           setK8sIdOptions([...new Set(certs.map((cert) => cert.k8sId).filter(Boolean))]);
+          setK8sIdOptionsLoadFailed(false);
         }
       })
       .catch(() => {
-        if (k8sCertsRequest.isCurrent(requestId)) setK8sIdOptions([]);
+        if (k8sCertsRequest.isCurrent(requestId)) {
+          setK8sIdOptions([]);
+          setK8sIdOptionsLoadFailed(true);
+        }
       });
-  }, [k8sCertsRequest]);
+  }, [k8sCertsRequest, registryReloadNonce]);
 
   useEffect(
     () => () => {
@@ -374,6 +404,11 @@ const ClusterPage = () => {
     [loadNsRegistry, t],
   );
 
+  // A registry entry owns the probes whose endpoint or address is its own namesrvAddr (the
+  // probe overwrites endpoint with that address and name with the entry name). nsClusterName
+  // is the broker cluster name discovered behind the probed NameServer, so two entries can
+  // report the same one — matching it pairs the row with whichever of them was registered
+  // first and reads the config of the wrong NameServer.
   const resolveNameserverRegistryCluster = useCallback(
     (entry: NameserverRegistryEntry) => {
       const namesrvAddr = safeText(entry.namesrvAddr);
@@ -382,8 +417,7 @@ const ClusterPage = () => {
         (cluster) =>
           cluster.endpoint === namesrvAddr ||
           cluster.nameServers.some((nameServer) => nameServer.addr === namesrvAddr) ||
-          cluster.name === name ||
-          cluster.nsClusterName === name,
+          cluster.name === name,
       );
     },
     [registryClusters],
@@ -704,6 +738,7 @@ const ClusterPage = () => {
     setConfigPreview(null);
     setConfigPreviewLoading(false);
     setConfigSubmitting(false);
+    setInitialFlushDisk(cfg.flushDiskType ?? 'ASYNC_FLUSH');
     configForm.setFieldsValue({
       flushDiskType: cfg.flushDiskType ?? 'ASYNC_FLUSH',
       autoCreateTopicEnable: cfg.autoCreateTopicEnable ?? false,
@@ -764,21 +799,59 @@ const ClusterPage = () => {
     }
   };
 
+  const releaseConfigSubmitLock = () => {
+    configSubmittingRef.current = false;
+    setConfigSubmitting(false);
+  };
+
   const handleConfigSubmit = async () => {
+    if (configSubmittingRef.current) return;
+    configSubmittingRef.current = true;
+    // Following the nsSubmittingRef convention from the nameserver dialog: the spinner on the
+    // OK button does not stop a click fired before React re-renders, so the lock has to be taken
+    // synchronously here, before any await. The write's finally releases it; the paths that never
+    // reach the write release it themselves, and cancelling the flush-disk confirmation releases
+    // it too so the dialog is not left dead.
+    setConfigSubmitting(true);
+    let values: ClusterConfigFormValues;
+    try {
+      values = await configForm.validateFields();
+    } catch {
+      releaseConfigSubmitLock();
+      return;
+    }
+    const request = buildConfigUpdateRequest(values);
+    if (!request) {
+      releaseConfigSubmitLock();
+      return;
+    }
+
+    // The flush disk type is the one knob here that a running Broker ignores until it restarts,
+    // so applying it gets an explicit second confirmation naming the change — a silent success
+    // toast would leave the operator believing the new mode is already in effect.
+    if (flushDiskChanged) {
+      Modal.confirm({
+        title: t('cluster.flushDiskRestartConfirmTitle'),
+        content: t('cluster.flushDiskRestartConfirmContent', {
+          from: initialFlushDisk ?? '-',
+          to: String(values.flushDiskType),
+        }),
+        onOk: () => applyConfigUpdate(request),
+        onCancel: releaseConfigSubmitLock,
+      });
+      return;
+    }
+    await applyConfigUpdate(request);
+  };
+
+  const applyConfigUpdate = async (
+    request: NonNullable<ReturnType<typeof buildConfigUpdateRequest>>,
+  ) => {
     // A write can change only some Brokers. Any preview from before the write,
     // including one still in flight, no longer describes the cluster afterward.
     configPreviewRequest.invalidate();
     setConfigPreview(null);
     setConfigPreviewLoading(false);
-    let values: ClusterConfigFormValues;
-    try {
-      values = await configForm.validateFields();
-    } catch {
-      return;
-    }
-    const request = buildConfigUpdateRequest(values);
-    if (!request) return;
-
     setConfigSubmitting(true);
     try {
       const result = await updateClusterConfig(request);
@@ -787,6 +860,7 @@ const ClusterPage = () => {
         message.success(t('cluster.configUpdated'));
         setConfigModalOpen(false);
         setConfigPreview(null);
+        setInitialFlushDisk(null);
         return;
       }
 
@@ -800,6 +874,7 @@ const ClusterPage = () => {
     } catch {
       message.error(t('cluster.configUpdateFailed', { brokers: '' }));
     } finally {
+      configSubmittingRef.current = false;
       setConfigSubmitting(false);
     }
   };
@@ -1214,6 +1289,28 @@ const ClusterPage = () => {
       nsClusterName: string;
       cluster: ClusterInfo;
     };
+    // A broker whose runtime stats read failed carries diskUsage/tpsIn/tpsOut as Java zero
+    // defaults plus runtimeStatsAvailable=false (BrokerVO/RocketMQClusterProvider). Rendering the
+    // zero claims an empty disk and no traffic, so the cell and the order have to treat it as
+    // unknown - the same way the studio cluster page does.
+    const statsUnavailable = (broker: BrokerWithCluster) => broker.runtimeStatsAvailable === false;
+    const compareBrokerStats = (
+      left: BrokerWithCluster,
+      right: BrokerWithCluster,
+      field: 'diskUsage' | 'tpsIn' | 'tpsOut',
+      sortOrder?: SortOrder,
+    ): number => {
+      const leftUnavailable = statsUnavailable(left);
+      const rightUnavailable = statsUnavailable(right);
+      if (leftUnavailable || rightUnavailable) {
+        if (leftUnavailable === rightUnavailable) return 0;
+        // Ant Design reverses the comparator for a descending column, so invert this branch to
+        // keep unavailable brokers after measured ones in either order.
+        const unavailableAfterAvailable = sortOrder === 'descend' ? -1 : 1;
+        return leftUnavailable ? unavailableAfterAvailable : -unavailableAfterAvailable;
+      }
+      return left[field] - right[field];
+    };
     const brokerSearchText = searchText(brokerSearch);
 
     const allBrokers: BrokerWithCluster[] = registryClusters.flatMap((c) =>
@@ -1291,14 +1388,17 @@ const ClusterPage = () => {
         dataIndex: 'diskUsage',
         key: 'diskUsage',
         width: 150,
-        sorter: (a, b) => a.diskUsage - b.diskUsage,
-        render: (v: number) => (
-          <Progress
-            percent={roundPercent(v)}
-            size="small"
-            strokeColor={v > 85 ? '#ff4d4f' : v > 70 ? '#faad14' : '#1677ff'}
-          />
-        ),
+        sorter: (a, b, sortOrder) => compareBrokerStats(a, b, 'diskUsage', sortOrder),
+        render: (v: number, record: BrokerWithCluster) =>
+          statsUnavailable(record) ? (
+            <Text type="secondary">{t('common.unavailable')}</Text>
+          ) : (
+            <Progress
+              percent={roundPercent(v)}
+              size="small"
+              strokeColor={v > 85 ? '#ff4d4f' : v > 70 ? '#faad14' : '#1677ff'}
+            />
+          ),
       },
       {
         title: t('common.address'),
@@ -1315,8 +1415,13 @@ const ClusterPage = () => {
         key: 'tpsIn',
         width: 90,
         align: 'right',
-        sorter: (a, b) => a.tpsIn - b.tpsIn,
-        render: (v: number) => v.toLocaleString(),
+        sorter: (a, b, sortOrder) => compareBrokerStats(a, b, 'tpsIn', sortOrder),
+        render: (v: number, record: BrokerWithCluster) =>
+          statsUnavailable(record) ? (
+            <Text type="secondary">{t('common.unavailable')}</Text>
+          ) : (
+            v.toLocaleString()
+          ),
       },
       {
         title: 'TPS Out',
@@ -1324,8 +1429,13 @@ const ClusterPage = () => {
         key: 'tpsOut',
         width: 90,
         align: 'right',
-        sorter: (a, b) => a.tpsOut - b.tpsOut,
-        render: (v: number) => v.toLocaleString(),
+        sorter: (a, b, sortOrder) => compareBrokerStats(a, b, 'tpsOut', sortOrder),
+        render: (v: number, record: BrokerWithCluster) =>
+          statsUnavailable(record) ? (
+            <Text type="secondary">{t('common.unavailable')}</Text>
+          ) : (
+            v.toLocaleString()
+          ),
       },
       {
         title: t('common.actions'),
@@ -1406,6 +1516,7 @@ const ClusterPage = () => {
               configPreviewRequest.invalidate();
               setConfigModalOpen(false);
               setConfigPreview(null);
+              setInitialFlushDisk(null);
             }}
             onOk={() => void handleConfigSubmit()}
             confirmLoading={configSubmitting}
@@ -1416,6 +1527,7 @@ const ClusterPage = () => {
                 size="small"
                 icon={<EyeOutlined />}
                 loading={configPreviewLoading}
+                disabled={configSubmitting}
                 onClick={() => void handleConfigPreview()}
               >
                 {t('cluster.configPreview')}
@@ -1449,6 +1561,14 @@ const ClusterPage = () => {
                   </Form.Item>
                 </Col>
               </Row>
+              {flushDiskChanged && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginBottom: 12 }}
+                  message={t('cluster.flushDiskRestartWarning')}
+                />
+              )}
               <Row gutter={16}>
                 <Col span={12}>
                   <Form.Item label={t('cluster.maxMessageSize')} name="maxMessageSizeMB">
@@ -1697,7 +1817,7 @@ const ClusterPage = () => {
 
     const proxyColumns: ColumnsType<ProxyRow> = [
       {
-        title: t('cluster.brokerClusterName'),
+        title: t('cluster.proxyClusterName'),
         dataIndex: 'nsClusterName',
         key: 'nsClusterName',
         minWidth: 160,
@@ -1785,9 +1905,16 @@ const ClusterPage = () => {
                   okText: t('common.confirm'),
                   cancelText: t('common.cancel'),
                   onOk: async () => {
-                    await restartProxy({ clusterId: record.clusterId, addr: record.addr });
-                    await requestRefresh('operation');
-                    message.success(t('cluster.restartProxySubmitted', { addr: record.addr }));
+                    // antd's confirm wrapper drops a rejected onOk: without this catch a failed
+                    // restart leaves the operator with no outcome at all — no toast, and a dialog
+                    // that resets its spinner as if nothing had been requested.
+                    try {
+                      await restartProxy({ clusterId: record.clusterId, addr: record.addr });
+                      await requestRefresh('operation');
+                      message.success(t('cluster.restartProxySubmitted', { addr: record.addr }));
+                    } catch {
+                      message.error(t('cluster.restartProxyFailed', { addr: record.addr }));
+                    }
                   },
                 });
               }}
@@ -1840,6 +1967,9 @@ const ClusterPage = () => {
     nameServers: totalNameServers,
     proxies: totalProxies,
   } = countClusterComponents(clusters);
+
+  const registryDataLoadFailed =
+    registryClustersLoadFailed || nsRegistryLoadFailed || k8sIdOptionsLoadFailed;
 
   return (
     <div style={{ padding: 24 }}>
@@ -1904,6 +2034,19 @@ const ClusterPage = () => {
           message={instanceLoadError}
           action={
             <Button size="small" onClick={() => setInstanceLoadKey((key) => key + 1)}>
+              {t('common.retry')}
+            </Button>
+          }
+          style={{ marginBottom: 16 }}
+        />
+      )}
+      {registryDataLoadFailed && (
+        <Alert
+          type="warning"
+          showIcon
+          message={t('common.fetchDataFailed')}
+          action={
+            <Button size="small" onClick={() => setRegistryReloadNonce((nonce) => nonce + 1)}>
               {t('common.retry')}
             </Button>
           }

@@ -174,12 +174,15 @@ public class AliyunInstanceProvider implements InstanceProvider {
         for (int page = 1; ; page++) {
             ListTopicsResponseBody.Data data = fetchTopicPage(ctx, type, search, page, AliyunConverters.PAGE_SIZE);
             List<ListTopicsResponseBody.List> list = data == null ? null : data.getList();
-            if (list == null || list.isEmpty()) {
+            Long totalCount = data == null ? null : data.getTotalCount();
+            int returned = list == null ? 0 : list.size();
+            requireCompletePage("topic", page, returned, totalCount);
+            if (returned == 0) {
                 break;
             }
             topics.addAll(toTopics(list, instanceId));
-            if (hasFetchedAll(page, AliyunConverters.PAGE_SIZE, data.getTotalCount())
-                    || list.size() < AliyunConverters.PAGE_SIZE) {
+            if (hasFetchedAll(page, returned, totalCount)
+                    || isUnknownTotalCount(totalCount) && returned < AliyunConverters.PAGE_SIZE) {
                 break;
             }
         }
@@ -238,8 +241,22 @@ public class AliyunInstanceProvider implements InstanceProvider {
         return topics;
     }
 
-    private static boolean hasFetchedAll(int page, int pageSize, Long totalCount) {
-        return totalCount != null && totalCount >= 0L && (long) page * pageSize >= totalCount;
+    private static boolean hasFetchedAll(int page, int returned, Long totalCount) {
+        long offset = (long) (page - 1) * AliyunConverters.PAGE_SIZE;
+        return totalCount != null && totalCount >= 0L && offset + returned >= totalCount;
+    }
+
+    private static void requireCompletePage(String resource, int page, int returned, Long totalCount) {
+        long offset = (long) (page - 1) * AliyunConverters.PAGE_SIZE;
+        if (totalCount != null && totalCount >= 0L
+                && returned < AliyunConverters.PAGE_SIZE && offset + returned < totalCount) {
+            throw new BusinessException(502,
+                    "Aliyun returned an incomplete " + resource + " page");
+        }
+    }
+
+    private static boolean isUnknownTotalCount(Long totalCount) {
+        return totalCount == null || totalCount < 0L;
     }
 
     private static PageResult<TopicVO> paginate(List<TopicVO> topics, int page, int pageSize) {
@@ -248,6 +265,15 @@ public class AliyunInstanceProvider implements InstanceProvider {
         int from = (int) Math.min(offset, total);
         int to = from + (int) Math.min(pageSize, total - from);
         return PageResult.of(topics.subList(from, to), total, page, pageSize);
+    }
+
+    private static PageResult<ConsumerGroupVO> paginateConsumerGroups(List<ConsumerGroupVO> groups,
+                                                                        int page, int pageSize) {
+        int total = groups.size();
+        long offset = Pagination.pageOffset(page, pageSize);
+        int from = (int) Math.min(offset, total);
+        int to = from + (int) Math.min(pageSize, total - from);
+        return PageResult.of(groups.subList(from, to), total, page, pageSize);
     }
 
     @Override
@@ -365,12 +391,15 @@ public class AliyunInstanceProvider implements InstanceProvider {
                     ListConsumerGroupsResponseBody::getMessage);
             ListConsumerGroupsResponseBody.Data data = body.getData();
             List<ListConsumerGroupsResponseBody.List> list = data == null ? null : data.getList();
-            if (list == null || list.isEmpty()) {
+            Long totalCount = data == null ? null : data.getTotalCount();
+            int returned = list == null ? 0 : list.size();
+            requireCompletePage("consumer group", page, returned, totalCount);
+            if (returned == 0) {
                 break;
             }
             all.addAll(list);
-            if (hasFetchedAll(page, AliyunConverters.PAGE_SIZE, data.getTotalCount())
-                    || list.size() < AliyunConverters.PAGE_SIZE) {
+            if (hasFetchedAll(page, returned, totalCount)
+                    || isUnknownTotalCount(totalCount) && returned < AliyunConverters.PAGE_SIZE) {
                 break;
             }
         }
@@ -380,6 +409,45 @@ public class AliyunInstanceProvider implements InstanceProvider {
                 continue;
             }
             groups.add(AliyunConverters.toConsumerGroupVO(item, instanceId));
+        }
+        return groups;
+    }
+
+    @Override
+    public PageResult<ConsumerGroupVO> listConsumerGroupsPage(String instanceId, String search,
+                                                               int page, int pageSize) {
+        Context ctx = resolve(instanceId);
+        ListConsumerGroupsRequest.Builder builder = ListConsumerGroupsRequest.builder()
+                .instanceId(ctx.cloudInstanceId())
+                .pageNumber(page)
+                .pageSize(pageSize);
+        if (StringUtils.hasText(search)) {
+            builder.filter(search);
+        }
+        ListConsumerGroupsResponse response = clientFactory.call(ctx.credentialId(), ctx.regionId(),
+                client -> client.listConsumerGroups(builder.build()));
+        ListConsumerGroupsResponseBody body = AliyunResponseValidator.requireReadableBody(
+                "consumer group listing", response == null ? null : response.getBody(),
+                ListConsumerGroupsResponseBody::getSuccess, ListConsumerGroupsResponseBody::getCode,
+                ListConsumerGroupsResponseBody::getMessage);
+        ListConsumerGroupsResponseBody.Data data = body.getData();
+        Long totalCount = data == null ? null : data.getTotalCount();
+        if (totalCount == null || totalCount < 0L) {
+            return paginateConsumerGroups(listConsumerGroups(instanceId, search), page, pageSize);
+        }
+        return PageResult.of(toConsumerGroups(data.getList(), instanceId), boundedCount(totalCount), page, pageSize);
+    }
+
+    private static List<ConsumerGroupVO> toConsumerGroups(
+            List<ListConsumerGroupsResponseBody.List> rows, String instanceId) {
+        if (rows == null || rows.isEmpty()) {
+            return List.of();
+        }
+        List<ConsumerGroupVO> groups = new ArrayList<>(rows.size());
+        for (ListConsumerGroupsResponseBody.List row : rows) {
+            if (row != null) {
+                groups.add(AliyunConverters.toConsumerGroupVO(row, instanceId));
+            }
         }
         return groups;
     }

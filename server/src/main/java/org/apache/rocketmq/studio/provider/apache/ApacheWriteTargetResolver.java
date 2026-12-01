@@ -37,7 +37,7 @@ public final class ApacheWriteTargetResolver {
         ClusterInfo info = admin.examineBrokerClusterInfo();
         if (info == null || info.getClusterAddrTable() == null || info.getBrokerAddrTable() == null
                 || info.getClusterAddrTable().isEmpty()) {
-            throw new BusinessException(409, "Incomplete cluster topology; write rejected");
+            throw new BusinessException(409, "No broker cluster is registered under the NameServer of this instance; deploy brokers or check the cluster registration before creating or modifying resources");
         }
         String cluster = ownedCluster;
         if (instance.getId() == null) {

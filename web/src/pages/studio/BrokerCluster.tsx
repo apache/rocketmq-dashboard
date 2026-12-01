@@ -29,6 +29,7 @@ import {
   App,
   Select,
   theme,
+  Typography,
 } from 'antd';
 import {
   ArrowClockwise,
@@ -66,12 +67,19 @@ interface BrokerRecord {
   tpsOut: number | null;
 }
 
+/**
+ * Sort key that keeps a broker whose runtime stats are unavailable (`null`, rendered as `-`) after
+ * every measured one in both directions: Ant Design negates the comparator for a descending
+ * column, so an unknown value cannot simply sort as the lowest number.
+ */
+const tpsSortValue = (value: number | null, sortOrder?: 'ascend' | 'descend' | null): number =>
+  value ?? (sortOrder === 'descend' ? Number.MIN_SAFE_INTEGER : Number.MAX_SAFE_INTEGER);
+
 interface NameServerRecord {
   key: string;
   k8sCluster: string;
   name: string;
   status: NodeStatus;
-  version: string;
   address: string;
 }
 
@@ -80,7 +88,6 @@ interface ProxyRecord {
   k8sCluster: string;
   name: string;
   status: NodeStatus;
-  version: string;
   address: string;
   grpcPort: string;
   connections: number;
@@ -101,7 +108,6 @@ const NAMESERVER_EXPORT_COLUMNS: CsvColumn<NameServerRecord>[] = [
   { header: 'Cluster', value: (nameServer) => nameServer.k8sCluster },
   { header: 'NameServer Name', value: (nameServer) => nameServer.name },
   { header: 'Status', value: (nameServer) => nameServer.status },
-  { header: 'Version', value: (nameServer) => nameServer.version },
   { header: 'Address', value: (nameServer) => nameServer.address },
 ];
 
@@ -109,7 +115,6 @@ const PROXY_EXPORT_COLUMNS: CsvColumn<ProxyRecord>[] = [
   { header: 'Cluster', value: (proxy) => proxy.k8sCluster },
   { header: 'Proxy Name', value: (proxy) => proxy.name },
   { header: 'Status', value: (proxy) => proxy.status },
-  { header: 'Version', value: (proxy) => proxy.version },
   { header: 'HTTP Address', value: (proxy) => proxy.address },
   { header: 'gRPC Address', value: (proxy) => proxy.grpcPort },
   { header: 'Connections', value: (proxy) => proxy.connections },
@@ -168,7 +173,6 @@ function mapClusters(clusters: ClusterInfo[]): {
         k8sCluster: clusterLabel,
         name: nameServer.addr,
         status: normalizeStatus(nameServer.status),
-        version: cluster.version,
         address: nameServer.addr,
       });
     });
@@ -180,7 +184,6 @@ function mapClusters(clusters: ClusterInfo[]): {
         k8sCluster: clusterLabel,
         name: proxy.addr,
         status: normalizeStatus(proxy.status),
-        version: cluster.version,
         address: proxy.addr,
         grpcPort: proxy.grpcPort ? `${host}:${proxy.grpcPort}` : '-',
         connections: proxy.connections ?? 0,
@@ -200,6 +203,8 @@ const BrokerClusterPage = () => {
   const [nameServerData, setNameServerData] = useState<NameServerRecord[]>([]);
   const [proxyData, setProxyData] = useState<ProxyRecord[]>([]);
   const [instances, setInstances] = useState<Instance[]>([]);
+  const [instancesLoadFailed, setInstancesLoadFailed] = useState(false);
+  const [instancesReloadNonce, setInstancesReloadNonce] = useState(0);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string | undefined>(undefined);
   const mountedRef = useRef(true);
   const loadRequestId = useRef(0);
@@ -214,35 +219,46 @@ const BrokerClusterPage = () => {
     setProxyData([]);
   }, []);
 
-  const loadData = useCallback(async () => {
-    // A completed snapshot remains useful on refresh, but never under a different instance.
-    if (requestedInstanceRef.current !== selectedInstanceId) {
-      requestedInstanceRef.current = selectedInstanceId;
-      clearData();
-    }
-    if (!selectedInstanceId && !isMockMode()) {
-      clearData();
-      return;
-    }
-    const requestId = ++loadRequestId.current;
-    setLoading(true);
-    try {
-      const clusters = await listClusters(selectedInstanceId);
-      if (!mountedRef.current || requestId !== loadRequestId.current) return;
-      const mapped = mapClusters(clusters);
-      setBrokerData(mapped.brokers);
-      setNameServerData(mapped.nameServers);
-      setProxyData(mapped.proxies);
-    } catch {
-      if (!mountedRef.current || requestId !== loadRequestId.current) return;
-      clearData();
-      message.error(t('common.refreshFailed'));
-    } finally {
-      if (mountedRef.current && requestId === loadRequestId.current) {
-        setLoading(false);
+  // A failing live-refresh tick must neither toast on every interval nor blank the topology the
+  // user is looking at: a transient broker/instance outage would otherwise turn into an error
+  // toast every REFRESH_INTERVAL_MS and an empty table between ticks. Silent ticks keep the last
+  // good data; explicit refreshes keep the loud failure. (Same rationale as the consumer page's
+  // silent auto-refresh.)
+  const loadData = useCallback(
+    async (silent = false) => {
+      // A completed snapshot remains useful on refresh, but never under a different instance.
+      if (requestedInstanceRef.current !== selectedInstanceId) {
+        requestedInstanceRef.current = selectedInstanceId;
+        clearData();
       }
-    }
-  }, [clearData, message, selectedInstanceId, t]);
+      if (!selectedInstanceId && !isMockMode()) {
+        clearData();
+        return;
+      }
+      const requestId = ++loadRequestId.current;
+      if (!silent) setLoading(true);
+      try {
+        const clusters = await listClusters(selectedInstanceId);
+        if (!mountedRef.current || requestId !== loadRequestId.current) return;
+        const mapped = mapClusters(clusters);
+        setBrokerData(mapped.brokers);
+        setNameServerData(mapped.nameServers);
+        setProxyData(mapped.proxies);
+      } catch {
+        if (!mountedRef.current || requestId !== loadRequestId.current) return;
+        if (silent) return;
+        clearData();
+        message.error(t('common.refreshFailed'));
+      } finally {
+        // The latest request clears the spinner even when it is a silent tick: a tick that
+        // supersedes an explicit refresh would otherwise leave that refresh's spinner on forever.
+        if (mountedRef.current && requestId === loadRequestId.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [clearData, message, selectedInstanceId, t],
+  );
 
   useEffect(() => {
     let active = true;
@@ -251,6 +267,7 @@ const BrokerClusterPage = () => {
         if (!active) return;
         const apacheInstances = nextInstances.filter(supportsApacheRuntime);
         setInstances(apacheInstances);
+        setInstancesLoadFailed(false);
         setSelectedInstanceId((current) =>
           apacheInstances.some((instance) => instance.name === current)
             ? current
@@ -258,14 +275,15 @@ const BrokerClusterPage = () => {
         );
       })
       .catch(() => {
+        // A transient toast still left the page looking like a deployment without instances, and
+        // clearing the loaded topology discarded data the failure says nothing about.
         if (!active) return;
-        clearData();
-        message.error(t('common.fetchDataFailed'));
+        setInstancesLoadFailed(true);
       });
     return () => {
       active = false;
     };
-  }, [clearData, message, t]);
+  }, [instancesReloadNonce, t]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -279,7 +297,7 @@ const BrokerClusterPage = () => {
     };
   }, [loadData]);
 
-  useVisiblePolling(autoRefresh, REFRESH_INTERVAL_MS, loadData);
+  useVisiblePolling(autoRefresh, REFRESH_INTERVAL_MS, () => void loadData(true));
 
   const renderStatus = (status: string) => {
     const config: Record<string, { color: string; label: string }> = {
@@ -402,7 +420,8 @@ const BrokerClusterPage = () => {
       render: (value: number | null) => (
         <span style={{ fontWeight: 500 }}>{value?.toLocaleString() ?? '-'}</span>
       ),
-      sorter: (a: BrokerRecord, b: BrokerRecord) => (a.tpsIn ?? -1) - (b.tpsIn ?? -1),
+      sorter: (a: BrokerRecord, b: BrokerRecord, sortOrder?: 'ascend' | 'descend' | null) =>
+        tpsSortValue(a.tpsIn, sortOrder) - tpsSortValue(b.tpsIn, sortOrder),
     },
     {
       title: t('brokerCluster.tpsOut'),
@@ -411,7 +430,8 @@ const BrokerClusterPage = () => {
       render: (value: number | null) => (
         <span style={{ fontWeight: 500 }}>{value?.toLocaleString() ?? '-'}</span>
       ),
-      sorter: (a: BrokerRecord, b: BrokerRecord) => (a.tpsOut ?? -1) - (b.tpsOut ?? -1),
+      sorter: (a: BrokerRecord, b: BrokerRecord, sortOrder?: 'ascend' | 'descend' | null) =>
+        tpsSortValue(a.tpsOut, sortOrder) - tpsSortValue(b.tpsOut, sortOrder),
     },
   ];
 
@@ -434,7 +454,6 @@ const BrokerClusterPage = () => {
       key: 'status',
       render: renderStatus,
     },
-    { title: t('brokerCluster.version'), dataIndex: 'version', key: 'version' },
     {
       title: t('common.address'),
       dataIndex: 'address',
@@ -474,7 +493,6 @@ const BrokerClusterPage = () => {
       key: 'status',
       render: renderStatus,
     },
-    { title: t('brokerCluster.version'), dataIndex: 'version', key: 'version' },
     {
       title: t('brokerCluster.httpAddr'),
       dataIndex: 'address',
@@ -547,9 +565,25 @@ const BrokerClusterPage = () => {
             value={selectedInstanceId}
             onChange={setSelectedInstanceId}
             placeholder={t('common.selectInstance')}
+            status={instancesLoadFailed ? 'error' : undefined}
             style={{ minWidth: 180 }}
             options={instances.map((instance) => ({ value: instance.name, label: instance.name }))}
           />
+          {instancesLoadFailed && (
+            <Space size={4}>
+              <Typography.Text type="danger" style={{ fontSize: 14 }}>
+                {t('instance.listLoadFailed')}
+              </Typography.Text>
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0, height: 'auto' }}
+                onClick={() => setInstancesReloadNonce((nonce) => nonce + 1)}
+              >
+                {t('common.retry')}
+              </Button>
+            </Space>
+          )}
           <Button
             icon={<DownloadSimple size={14} />}
             size="small"

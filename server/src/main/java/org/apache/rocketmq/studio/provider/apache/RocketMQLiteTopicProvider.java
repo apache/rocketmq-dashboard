@@ -97,9 +97,6 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
     /** Upper bound on per-lite-topic offset lookups for one session detail. */
     static final int MAX_SESSION_LITE_TOPIC_SCAN = 200;
 
-    /** Mirror of {@code TopicAttributes.LITE_EXPIRATION_ATTRIBUTE}'s upper bound (30 days). */
-    static final int MAX_LITE_TTL_MINUTES = (int) TimeUnit.DAYS.toMinutes(30);
-
     private final MqAdminExtFactory adminFactory;
     private final RocketMQProperties properties;
     private final RuntimeAdminClientResolver runtimeAdminClientResolver;
@@ -198,9 +195,10 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
                         return;
                     }
                     // A parent topic can be sharded across brokers; the group binding is reported
-                    // by whichever broker owns the lite topic, so union across masters.
+                    // by whichever broker owns the lite topic, so union across masters and remember
+                    // which master reported each group for the per-broker backlog lookups.
                     parents.computeIfAbsent(parent, key -> new ParentTopicAccumulator(key, master))
-                            .groups.addAll(groups);
+                            .recordGroups(master, groups);
                 });
             }
         }
@@ -218,13 +216,21 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
         summary.setMaxTTL(ttlMillis);
 
         int topicCount = 0;
-        try {
-            GetParentTopicInfoResponseBody parentInfo = admin.getParentTopicInfo(parent.brokerAddr, parent.parentTopic);
-            if (parentInfo != null) {
-                topicCount = Math.max(parentInfo.getLiteTopicCount(), 0);
+        Set<String> countMasters = parent.reportingMasters.isEmpty()
+                ? Set.of(parent.firstBrokerAddr)
+                : parent.reportingMasters;
+        for (String master : countMasters) {
+            try {
+                GetParentTopicInfoResponseBody parentInfo = admin.getParentTopicInfo(master, parent.parentTopic);
+                if (parentInfo != null) {
+                    // A sharded parent exists on every master that reported it, so the total
+                    // lite topic count is the sum across those brokers.
+                    topicCount += Math.max(parentInfo.getLiteTopicCount(), 0);
+                }
+            } catch (Exception failure) {
+                log.debug("Failed to read parent topic info for {} on {}: {}",
+                        parent.parentTopic, master, failure.getMessage());
             }
-        } catch (Exception failure) {
-            log.debug("Failed to read parent topic info for {}: {}", parent.parentTopic, failure.getMessage());
         }
 
         long totalBacklog = 0;
@@ -233,17 +239,24 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
         int consumerCount = 0;
         int sessionBudget = MAX_LITE_SESSION_SCAN;
         for (String group : parent.groups) {
-            totalBacklog += groupLag(admin, parent.brokerAddr, group);
+            for (String brokerAddr : parent.groupBrokers.getOrDefault(group, Set.of(parent.firstBrokerAddr))) {
+                totalBacklog += groupLag(admin, brokerAddr, group);
+            }
             for (Connection connection : consumerConnections(admin, group)) {
                 if (sessionBudget-- <= 0) {
                     log.warn("LiteTopic session scan for {} truncated at {} sessions",
                             parent.parentTopic, MAX_LITE_SESSION_SCAN);
                     break;
                 }
+                LocatedClient located = locateClient(admin, masters, parent.parentTopic, group,
+                        connection.getClientId());
+                if (located == null || located.body.getLiteTopicCount() <= 0) {
+                    continue;
+                }
                 consumerCount++;
                 sessionIds.add(encodeSessionId(parent.parentTopic, group, connection.getClientId()));
-                Long active = clientLastAccess(admin, masters, parent.parentTopic, group,
-                        connection.getClientId());
+                Long active = located.body.getLastAccessTime() > 0
+                        ? located.body.getLastAccessTime() : null;
                 if (active != null && (lastActive == null || active > lastActive)) {
                     lastActive = active;
                 }
@@ -370,7 +383,7 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
         var instance = ownershipGuard.requireInstance(instanceId);
         String topicPattern = ResourceOwnershipGuard.requireText(rawTopicPattern, "topicPattern");
         var resource = ownershipGuard.topicResource(topicPattern);
-        ownershipGuard.check(instance, resource, true);
+        ownershipGuard.checkSlot(instance, resource, null, true);
         ownershipGuard.requireSupportedProvider(instance);
         if (resource.kind() != ResourceOwnershipGuard.Kind.TOPIC) {
             throw new BusinessException(409, "TTL can only be updated for a registered Lite parent topic");
@@ -380,7 +393,7 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
         }
         long minutes = Math.min(Math.max(Math.round(ttlMillis / 60000.0), 1), MAX_LITE_TTL_MINUTES);
         ownershipGuard.withOwned(instance, List.of(resource), () -> runtimeAdminClientResolver.execute(instance, admin -> {
-            var owner = ownershipGuard.check(instance, resource, true);
+            var owner = ownershipGuard.checkSlot(instance, resource, null, true);
             var target = ApacheWriteTargetResolver.resolve(admin, instance, owner.clusterId());
             // Read every master's config before writing any of them: a master that cannot be
             // examined must fail the request up front instead of being silently skipped, which
@@ -396,7 +409,11 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
             if (pending.isEmpty()) {
                 throw new BusinessException(404, "Lite parent topic not found: " + topicPattern);
             }
-            for (Map.Entry<String, TopicConfig> entry : pending.entrySet()) {
+            List<String> masters = new ArrayList<>(pending.keySet());
+            List<String> updatedMasters = new ArrayList<>();
+            for (int index = 0; index < masters.size(); index++) {
+                String master = masters.get(index);
+                TopicConfig config = pending.get(master);
                 // Attributes read back from the broker use bare keys ("lite.topic.expiration"),
                 // while the update protocol only accepts change entries ("+key=value"); a bare
                 // key is rejected with "add/alter attribute format is wrong". The broker merges
@@ -405,13 +422,49 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
                 // Only the TTL is altered.
                 Map<String, String> change = new HashMap<>();
                 change.put("+lite.topic.expiration", String.valueOf(minutes));
-                entry.getValue().setAttributes(change);
-                admin.createAndUpdateTopicConfig(entry.getKey(), entry.getValue());
+                config.setAttributes(change);
+                try {
+                    admin.createAndUpdateTopicConfig(master, config);
+                } catch (Exception failure) {
+                    restoreInterrupt(failure);
+                    if (updatedMasters.isEmpty()) {
+                        // No master was touched yet, so the cluster still holds the previous
+                        // expiration and the caller keeps the plain write error.
+                        throw failure;
+                    }
+                    // The masters listed above already store the new expiration while this one
+                    // does not: report that split - and the way out of it - instead of a bare
+                    // write error that hides which masters the request already changed.
+                    throw partialTtlUpdate(topicPattern, minutes, updatedMasters, master,
+                            masters.subList(index + 1, masters.size()), failure);
+                }
+                updatedMasters.add(master);
             }
             log.info("Extended LiteTopic TTL to {}ms ({} min) for parent topic {} on {} broker(s)",
                     ttlMillis, minutes, topicPattern, pending.size());
             return null;
         }));
+    }
+
+    /**
+     * Reports a TTL write phase that stopped after at least one master was rewritten: the caller
+     * needs to know which masters already store the new expiration, which one failed and which ones
+     * were not attempted. The extension is idempotent, so re-running it is the recovery path the
+     * message names.
+     */
+    private static BusinessException partialTtlUpdate(String topicPattern, long minutes,
+                                                      List<String> updatedMasters, String failedMaster,
+                                                      List<String> notUpdatedMasters,
+                                                      Exception failure) {
+        String untouched = notUpdatedMasters.isEmpty()
+                ? "every other master was already updated"
+                : "not updated yet: " + String.join(", ", notUpdatedMasters);
+        return new BusinessException(502, "LiteTopic TTL for " + topicPattern
+                + " is only partially applied: " + minutes + " minute(s) reached "
+                + String.join(", ", updatedMasters) + " before " + failedMaster + " failed ("
+                + failure.getMessage() + "); " + untouched
+                + ". Re-run the same TTL extension for " + topicPattern
+                + " to apply it to every master; the write is idempotent.");
     }
 
     /**
@@ -560,15 +613,6 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
         return null;
     }
 
-    private Long clientLastAccess(MQAdminExt admin, List<String> masters, String parentTopic,
-                                  String group, String clientId) {
-        LocatedClient located = locateClient(admin, masters, parentTopic, group, clientId);
-        if (located == null || located.body.getLastAccessTime() <= 0) {
-            return null;
-        }
-        return located.body.getLastAccessTime();
-    }
-
     private Set<Connection> consumerConnections(MQAdminExt admin, String group) {
         try {
             ConsumerConnection connection = admin.examineConsumerConnectionInfo(group);
@@ -681,19 +725,28 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
     /** One parent topic observed across broker masters, with its TTL and bound consumer groups. */
     private static final class ParentTopicAccumulator {
         private final String parentTopic;
-        private String brokerAddr;
+        private final String firstBrokerAddr;
+        private final Set<String> reportingMasters = new LinkedHashSet<>();
         private final Set<String> groups = new LinkedHashSet<>();
+        private final Map<String, Set<String>> groupBrokers = new LinkedHashMap<>();
         private int ttlMinutes = -1;
 
         private ParentTopicAccumulator(String parentTopic, String brokerAddr) {
             this.parentTopic = parentTopic;
-            this.brokerAddr = brokerAddr;
+            this.firstBrokerAddr = brokerAddr;
         }
 
         private void merge(String brokerAddr, Integer ttlMinutes) {
-            this.brokerAddr = brokerAddr;
+            reportingMasters.add(brokerAddr);
             if (ttlMinutes != null && ttlMinutes > this.ttlMinutes) {
                 this.ttlMinutes = ttlMinutes;
+            }
+        }
+
+        private void recordGroups(String brokerAddr, Set<String> reported) {
+            groups.addAll(reported);
+            for (String group : reported) {
+                groupBrokers.computeIfAbsent(group, key -> new LinkedHashSet<>()).add(brokerAddr);
             }
         }
     }

@@ -21,7 +21,7 @@ package catalog
 var defaultDocument = Document{
 	Version:              "2.0.0",
 	MinimumClientVersion: "2.0.0",
-	Digest:               "e07c4c4a447545da57697f9e333a717c4bff6b660cefdaf6acfe4c1074791b39",
+	Digest:               "a271358fe9ec12811181573e005a7bcdc72961ce95b581a7674e0d1046ed272f",
 	Tools: []Tool{
 		{
 			Name:                 "rmq.acl.list",
@@ -40,7 +40,7 @@ var defaultDocument = Document{
 					{Name: "page", Kind: ObjectField, Object: &InputSchema{
 						Fields: []Field{
 							{Name: "page", Flag: "page", Kind: IntegerField, Minimum: 1, HasMinimum: true},
-							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true},
+							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true, Maximum: 100, HasMaximum: true},
 						},
 					}},
 				},
@@ -163,7 +163,7 @@ var defaultDocument = Document{
 					{Name: "page", Kind: ObjectField, Object: &InputSchema{
 						Fields: []Field{
 							{Name: "page", Flag: "page", Kind: IntegerField, Minimum: 1, HasMinimum: true},
-							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true},
+							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true, Maximum: 100, HasMaximum: true},
 						},
 					}},
 				},
@@ -250,6 +250,7 @@ var defaultDocument = Document{
 			InputSchema: InputSchema{
 				Fields: []Field{
 					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "clusterId", Flag: "cluster-id", Description: "Optional physical RocketMQ cluster identifier within the Studio Instance.", Kind: StringField, MinLength: 1},
 					{Name: "groupName", Flag: "group-name", Description: "Fuzzy consumer group name filter.", Kind: StringField, MinLength: 1},
 				},
 			},
@@ -515,7 +516,7 @@ var defaultDocument = Document{
 					{Name: "page", Kind: ObjectField, Object: &InputSchema{
 						Fields: []Field{
 							{Name: "page", Flag: "page", Kind: IntegerField, Minimum: 1, HasMinimum: true},
-							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true},
+							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true, Maximum: 100, HasMaximum: true},
 						},
 					}},
 				},
@@ -679,6 +680,7 @@ var defaultDocument = Document{
 			InputSchema: InputSchema{
 				Fields: []Field{
 					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "clusterId", Flag: "cluster-id", Description: "Optional physical RocketMQ cluster identifier within the Studio Instance.", Kind: StringField, MinLength: 1},
 					{Name: "topicName", Flag: "topic-name", Description: "Fuzzy topic name filter.", Kind: StringField, MinLength: 1},
 					{Name: "type", Flag: "type", Kind: StringField, Enum: []string{"NORMAL", "FIFO", "DELAY", "TRANSACTION", "LITE"}},
 				},

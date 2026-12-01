@@ -19,7 +19,7 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vite
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { App, Modal } from 'antd';
+import { App, ConfigProvider, Modal } from 'antd';
 import { LangProvider } from '../../../i18n/LangContext';
 import type { BrokerRoute, Topic } from '../../../api/metadata';
 import { parseMessageProperties } from '../../../utils/messageProperties';
@@ -31,6 +31,7 @@ const topicServiceMocks = vi.hoisted(() => ({
   deleteTopic: vi.fn(),
   exportTopics: vi.fn(),
   getTopicConsumers: vi.fn(),
+  getTopicFeatures: vi.fn(),
   getTopicConsumerPage: vi.fn(),
   getTopicRoutes: vi.fn(),
   importTopics: vi.fn(),
@@ -46,6 +47,12 @@ const instanceServiceMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../services/topicService', () => topicServiceMocks);
+
+const liteTopicApiMocks = vi.hoisted(() => ({
+  queryLiteTopicList: vi.fn(),
+}));
+
+vi.mock('../../../api/liteTopic', () => liteTopicApiMocks);
 
 const mockTopicsList = (items: Topic[]) =>
   topicServiceMocks.listTopicsPage.mockResolvedValue({
@@ -125,7 +132,9 @@ const healthyBrokerRoute: BrokerRoute = {
   replicaCount: 1,
 };
 
-const renderWithProviders = (initialEntry = '/instance/topic') =>
+const renderWithProviders = (
+  initialEntry: string | { pathname: string; state?: unknown } = '/instance/topic',
+) =>
   render(
     <App>
       <LangProvider>
@@ -155,6 +164,7 @@ const getSendDialog = async () => {
 describe('TopicPage', () => {
   beforeEach(() => {
     mockTopicsList(buildTopics(25));
+    topicServiceMocks.getTopicFeatures.mockResolvedValue({ mixedTypeEnabled: false });
     topicServiceMocks.listAllTopics.mockResolvedValue(buildTopics(25));
     topicServiceMocks.exportTopics.mockResolvedValue('"Name"\n"topic-01"');
     topicServiceMocks.batchDeleteTopics.mockResolvedValue({ deleted: [], failed: [] });
@@ -219,6 +229,19 @@ describe('TopicPage', () => {
     Modal.destroyAll();
     cleanup();
     vi.clearAllMocks();
+  });
+
+  it('offers the Mixed type filter only when the feature probe enables it', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    topicServiceMocks.getTopicFeatures.mockResolvedValue({ mixedTypeEnabled: true });
+
+    renderWithProviders();
+
+    await waitFor(() => expect(topicServiceMocks.getTopicFeatures).toHaveBeenCalled());
+    const typeFilter = screen.getByTestId('topic-type-filter');
+    await user.click(within(typeFilter).getByRole('combobox'));
+
+    expect(await screen.findByTitle('混合')).toBeInTheDocument();
   });
 
   it('shows the selected Proxy deployment type explicitly', async () => {
@@ -287,6 +310,8 @@ describe('TopicPage', () => {
 
     await user.click(screen.getByRole('button', { name: /创建 Topic/ }));
     const dialog = await screen.findByRole('dialog', { name: /创建 Topic/ });
+    // The MIXED card is opt-in: without the backend switch the dialog keeps its five types.
+    expect(within(dialog).queryByRole('radio', { name: '混合消息' })).not.toBeInTheDocument();
     // 用户约定 2026-10-16：读写队列提示合并为单条、跟随输入值，并说明读写一般需一致。
     expect(
       within(dialog).getByText(
@@ -298,6 +323,18 @@ describe('TopicPage', () => {
     await user.type(inputs[0], '16');
     expect(within(dialog).getByText(/每个 Broker 节点写 16 \/ 读 8 个队列/)).toBeInTheDocument();
     expect(within(dialog).getAllByText(/每个 Broker 节点写/).length).toBe(1);
+  });
+
+  // 创建规则从「资源模型」页的判定流程图搬到了创建表单上的问号弹窗（用户约定 2026-10-26）。
+  it('explains the naming rule from a question mark on the create form', async () => {
+    renderWithProviders('/instance/instance-proxy-1/topic');
+    await screen.findByText('topic-01');
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+
+    await user.click(screen.getByRole('button', { name: /创建 Topic/ }));
+    const dialog = await screen.findByRole('dialog', { name: /创建 Topic/ });
+    await user.click(within(dialog).getByRole('button', { name: '查看资源命名与归属规则' }));
+    expect(await screen.findByText('资源命名与归属规则')).toBeInTheDocument();
   });
 
   it('gives each of the four row actions its own color', async () => {
@@ -362,6 +399,101 @@ describe('TopicPage', () => {
     expect(within(getTableBody()).getByText('topic-b')).toBeInTheDocument();
     expect(within(getTableBody()).getByText('server page response')).toBeInTheDocument();
     expect(within(getTableBody()).queryByText('create response')).not.toBeInTheDocument();
+  });
+
+  it('sends the Lite TTL when creating a Lite parent topic', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders('/instance/instance-proxy-1/topic');
+
+    await screen.findByText('topic-01');
+    await user.click(screen.getByRole('button', { name: /创建 Topic/ }));
+    const dialog = await screen.findByRole('dialog', { name: /创建 Topic/ });
+    await user.type(within(dialog).getByLabelText('Topic 名称'), 'chat');
+    await user.click(within(dialog).getByText('LiteTopic'));
+
+    // The TTL input appears only for LITE creates and is prefilled with one day (1440 minutes).
+    const ttl = within(dialog).getByLabelText('TTL（分钟）') as HTMLInputElement;
+    expect(ttl.value).toBe('1440');
+
+    await user.click(within(dialog).getByRole('button', { name: /创\s*建/ }));
+
+    await waitFor(() => expect(topicServiceMocks.createTopic).toHaveBeenCalledTimes(1));
+    expect(topicServiceMocks.createTopic).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'chat', type: 'LITE', liteTtlMinutes: 1440 }),
+    );
+  });
+
+  it('leaves the Lite TTL out of non-Lite creates', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders('/instance/instance-proxy-1/topic');
+
+    await screen.findByText('topic-01');
+    await user.click(screen.getByRole('button', { name: /创建 Topic/ }));
+    const dialog = await screen.findByRole('dialog', { name: /创建 Topic/ });
+    expect(within(dialog).queryByLabelText('TTL（分钟）')).not.toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText('Topic 名称'), 'orders');
+    await user.click(within(dialog).getByRole('button', { name: /创\s*建/ }));
+
+    await waitFor(() => expect(topicServiceMocks.createTopic).toHaveBeenCalledTimes(1));
+    expect(topicServiceMocks.createTopic.mock.calls[0][0]).not.toHaveProperty('liteTtlMinutes');
+  });
+
+  it('never sends the Lite TTL on topic updates', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const liteTopic = { ...buildTopics(1)[0], type: 'LITE' };
+    mockTopicsList([liteTopic]);
+    renderWithProviders('/instance/instance-proxy-1/topic');
+
+    await screen.findByText('topic-01');
+    const row = screen.getByText('topic-01').closest('tr') as HTMLElement;
+    await user.click(within(row).getByRole('button', { name: /配置/ }));
+    const dialog = await screen.findByRole('dialog', { name: /编辑 Topic/ });
+
+    // TTL is create-only: the edit dialog has no TTL input even for a Lite parent topic.
+    expect(within(dialog).queryByLabelText('TTL（分钟）')).not.toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: /保\s*存/ }));
+
+    await waitFor(() => expect(topicServiceMocks.updateTopic).toHaveBeenCalledTimes(1));
+    expect(topicServiceMocks.updateTopic.mock.calls[0][0]).not.toHaveProperty('liteTtlMinutes');
+  });
+
+  it('opens the create dialog with LITE preselected for the LiteTopic page action', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders({
+      pathname: '/instance/instance-proxy-1/topic',
+      state: { createType: 'LITE' },
+    });
+
+    const dialog = await screen.findByRole('dialog', { name: /创建 Topic/ });
+    expect(within(dialog).getByLabelText('TTL（分钟）')).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText('Topic 名称'), 'chat');
+    await user.click(within(dialog).getByRole('button', { name: /创\s*建/ }));
+
+    await waitFor(() => expect(topicServiceMocks.createTopic).toHaveBeenCalledTimes(1));
+    expect(topicServiceMocks.createTopic).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'chat', type: 'LITE', liteTtlMinutes: 1440 }),
+    );
+  });
+
+  it('offers the Mixed type in the create dialog only when the feature probe enables it', async () => {
+    topicServiceMocks.getTopicFeatures.mockResolvedValue({ mixedTypeEnabled: true });
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders('/instance/instance-proxy-1/topic');
+    await screen.findByText('topic-01');
+
+    await user.click(await screen.findByRole('button', { name: /创建 Topic/ }));
+    const dialog = await screen.findByRole('dialog', { name: /创建 Topic/ });
+    await waitFor(() => expect(topicServiceMocks.getTopicFeatures).toHaveBeenCalled());
+
+    await user.type(within(dialog).getByLabelText('Topic 名称'), 'mixed-demo');
+    await user.click(within(dialog).getByRole('radio', { name: '混合消息' }));
+    await user.click(within(dialog).getByRole('button', { name: /创\s*建/ }));
+
+    await waitFor(() => expect(topicServiceMocks.createTopic).toHaveBeenCalledTimes(1));
+    expect(topicServiceMocks.createTopic).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'mixed-demo', type: 'MIXED' }),
+    );
   });
 
   it('updates topic config through the update service and reloads the page', async () => {
@@ -752,6 +884,148 @@ describe('TopicPage', () => {
     // Those rows never arrived, so an empty table must not read as "nobody consumes this topic".
     expect(await screen.findByText('消费者加载失败，请重试')).toBeInTheDocument();
   });
+
+  it('reportsFailedConsumerPaginationAndRetriesTheRequestedPageTest', async () => {
+    const consumers = (prefix: string) =>
+      Array.from({ length: 20 }, (_, index) => ({
+        group: `${prefix}-${index + 1}`,
+        consumeType: 'CONSUME_PASSIVELY',
+        messageModel: 'CLUSTERING',
+        consumeTps: 0,
+        diffTotal: 0,
+      }));
+    let failNextPage = true;
+    topicServiceMocks.getTopicConsumerPage.mockImplementation(
+      async (_name, _instanceId, page, pageSize) => {
+        if (page === 2 && failNextPage) {
+          failNextPage = false;
+          throw new Error('consumer page timed out');
+        }
+        return {
+          items: consumers(page === 2 ? 'next-page' : 'first-page'),
+          total: 40,
+          page,
+          pageSize,
+        };
+      },
+    );
+    // This regression needs one real Topic row; the default 25-row inventory only
+    // adds unrelated table work while the detail pager is exercised.
+    mockTopicsList(buildTopics(1));
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderWithProviders('/instance/instance-proxy-1/topic');
+    const row = await screen.findByRole('row', { name: /topic-01/ });
+    await user.click(within(row).getByRole('button', { name: /详情/ }));
+    const dialog = await screen.findByRole('dialog', { name: /topic-01/ });
+    expect(await within(dialog).findByText('first-page-1')).toBeInTheDocument();
+    const pager = dialog.querySelector('.ant-pagination-item-2') as HTMLElement;
+    expect(pager).not.toBeNull();
+    await user.click(pager);
+
+    expect(await screen.findByText('Topic 详情加载失败，请稍后重试')).toBeInTheDocument();
+    expect(within(dialog).getByText('first-page-1')).toBeInTheDocument();
+    expect(dialog.querySelector('.ant-pagination-item-active')).toHaveTextContent('1');
+
+    await user.click(pager);
+    expect(await within(dialog).findByText('next-page-1')).toBeInTheDocument();
+    expect(within(dialog).queryByText('first-page-1')).not.toBeInTheDocument();
+    expect(dialog.querySelector('.ant-pagination-item-active')).toHaveTextContent('2');
+    expect(topicServiceMocks.getTopicConsumerPage).toHaveBeenLastCalledWith(
+      'topic-01',
+      'instance-proxy-1',
+      2,
+      20,
+    );
+  });
+
+  it.each(['newer page', 'closed detail', 'reopened detail', 'left page'])(
+    'ignoresFailedConsumerPageAfterItIsSupersededTest: %s',
+    async (transition) => {
+      let rejectPage!: (reason: Error) => void;
+      const oldPage = new Promise<never>((_resolve, reject) => {
+        rejectPage = reject;
+      });
+      topicServiceMocks.getTopicConsumerPage.mockImplementation(
+        async (_name, _instanceId, page, pageSize) => {
+          if (page === 2) return oldPage;
+          return {
+            items: Array.from({ length: 20 }, (_, index) => ({
+              group: `page-${page}-group-${index + 1}`,
+              consumeType: 'CONSUME_PASSIVELY',
+              messageModel: 'CLUSTERING',
+              consumeTps: 0,
+              diffTotal: 0,
+            })),
+            total: 60,
+            page,
+            pageSize,
+          };
+        },
+      );
+      mockTopicsList(buildTopics(1));
+      const user = userEvent.setup({ pointerEventsCheck: 0 });
+      const view = render(
+        <ConfigProvider theme={{ token: { motion: false } }}>
+          <App>
+            <LangProvider>
+              <MemoryRouter initialEntries={['/instance/instance-proxy-1/topic']}>
+                <TopicPage />
+              </MemoryRouter>
+            </LangProvider>
+          </App>
+        </ConfigProvider>,
+      );
+      const row = await screen.findByRole('row', { name: /topic-01/ });
+      await user.click(within(row).getByRole('button', { name: /详情/ }));
+      let dialog = await screen.findByRole('dialog', { name: /topic-01/ });
+      expect(await within(dialog).findByText('page-1-group-1')).toBeInTheDocument();
+      await user.click(dialog.querySelector('.ant-pagination-item-2') as HTMLElement);
+      await waitFor(() =>
+        expect(topicServiceMocks.getTopicConsumerPage).toHaveBeenLastCalledWith(
+          'topic-01',
+          'instance-proxy-1',
+          2,
+          20,
+        ),
+      );
+
+      if (transition === 'newer page') {
+        await user.click(dialog.querySelector('.ant-pagination-item-3') as HTMLElement);
+        expect(await within(dialog).findByText('page-3-group-1')).toBeInTheDocument();
+      } else if (transition === 'left page') {
+        // The application message surface survives ordinary page navigation.
+        view.rerender(
+          <ConfigProvider theme={{ token: { motion: false } }}>
+            <App>
+              <LangProvider>
+                <MemoryRouter initialEntries={['/instance/instance-proxy-1/topic']}>
+                  <div>another page</div>
+                </MemoryRouter>
+              </LangProvider>
+            </App>
+          </ConfigProvider>,
+        );
+        expect(screen.getByText('another page')).toBeInTheDocument();
+      } else {
+        await user.click(dialog.querySelector('.ant-modal-close') as HTMLElement);
+        await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+        if (transition === 'reopened detail') {
+          await user.click(within(row).getByRole('button', { name: /详情/ }));
+          dialog = await screen.findByRole('dialog', { name: /topic-01/ });
+          expect(await within(dialog).findByText('page-1-group-1')).toBeInTheDocument();
+        }
+      }
+      await act(async () => rejectPage(new Error('obsolete consumer page timed out')));
+      expect(screen.queryByText('Topic 详情加载失败，请稍后重试')).not.toBeInTheDocument();
+      if (transition === 'newer page') {
+        expect(within(dialog).getByText('page-3-group-1')).toBeInTheDocument();
+        expect(dialog.querySelector('.ant-pagination-item-active')).toHaveTextContent('3');
+      } else if (transition === 'reopened detail') {
+        expect(within(dialog).getByText('page-1-group-1')).toBeInTheDocument();
+        expect(dialog.querySelector('.ant-pagination-item-active')).toHaveTextContent('1');
+      }
+    },
+  );
 
   it('clamps back to a valid page when the current page becomes empty after a delete', async () => {
     const user = userEvent.setup({ pointerEventsCheck: 0 });
@@ -1394,6 +1668,86 @@ describe('TopicPage', () => {
     });
   });
 
+  it.each([
+    { lang: 'zh', key: '{Enter}', removeLabel: '删除第 2 个属性' },
+    { lang: 'zh', key: ' ', removeLabel: '删除第 2 个属性' },
+    { lang: 'en', key: '{Enter}', removeLabel: 'Remove property 2' },
+    { lang: 'en', key: ' ', removeLabel: 'Remove property 2' },
+  ])(
+    'removes the intended property with $key in $lang without sending Test',
+    async ({ lang, key, removeLabel }) => {
+      localStorage.setItem('rocketmq-studio-language', lang);
+      const user = userEvent.setup({ pointerEventsCheck: 0 });
+      mockTopicsList([buildTopics(1)[0]]);
+      renderWithProviders();
+
+      await user.click(await screen.findByRole('button', { name: /发送/ }));
+      const dialog = await getSendDialog();
+      fireEvent.change(within(dialog).getByLabelText('消息体 Body'), {
+        target: { value: '{"event":"created"}' },
+      });
+      for (let index = 0; index < 3; index += 1) {
+        await user.click(within(dialog).getByRole('button', { name: /添加属性/ }));
+      }
+      const propertyKeys = within(dialog).getAllByPlaceholderText('属性名');
+      const propertyValues = within(dialog).getAllByPlaceholderText('属性值');
+      ['traceId', 'traceId', 'route'].forEach((value, index) => {
+        fireEvent.change(propertyKeys[index], { target: { value } });
+      });
+      ['keep-first', 'remove-middle', 'keep-last'].forEach((value, index) => {
+        fireEvent.change(propertyValues[index], { target: { value } });
+      });
+
+      const submit = vi.fn((event: Event) => event.preventDefault());
+      dialog.querySelector('form')!.addEventListener('submit', submit);
+      act(() => propertyValues[1].focus());
+      await user.tab();
+      const removeButton = within(dialog).getByRole('button', { name: removeLabel });
+      expect(removeButton).toHaveFocus();
+      expect(removeButton).toHaveAttribute('type', 'button');
+      expect(topicServiceMocks.sendTopicMessage).not.toHaveBeenCalled();
+      await user.keyboard(key);
+
+      expect(within(dialog).queryByDisplayValue('remove-middle')).not.toBeInTheDocument();
+      expect(within(dialog).getAllByPlaceholderText('属性名')).toHaveLength(2);
+      expect(within(dialog).getByDisplayValue('keep-first')).toBeInTheDocument();
+      expect(within(dialog).getByDisplayValue('keep-last')).toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: removeLabel })).toBeInTheDocument();
+      expect(submit).not.toHaveBeenCalled();
+      expect(topicServiceMocks.sendTopicMessage).not.toHaveBeenCalled();
+
+      await user.click(within(dialog).getByRole('button', { name: /发\s*送/ }));
+      await waitFor(() => expect(topicServiceMocks.sendTopicMessage).toHaveBeenCalledTimes(1));
+      expect(topicServiceMocks.sendTopicMessage).toHaveBeenCalledWith({
+        topic: 'topic-01',
+        instanceId: 'instance-proxy-1',
+        body: '{"event":"created"}',
+        properties: { traceId: 'keep-first', route: 'keep-last' },
+      });
+    },
+  );
+
+  it('keeps pointer removal from sending the message Test', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    mockTopicsList([buildTopics(1)[0]]);
+    renderWithProviders();
+
+    await user.click(await screen.findByRole('button', { name: /发送/ }));
+    const dialog = await getSendDialog();
+    await user.click(within(dialog).getByRole('button', { name: /添加属性/ }));
+    await user.click(within(dialog).getByRole('button', { name: /添加属性/ }));
+    const propertyValues = within(dialog).getAllByPlaceholderText('属性值');
+    fireEvent.change(propertyValues[0], { target: { value: 'keep' } });
+    fireEvent.change(propertyValues[1], { target: { value: 'remove' } });
+
+    await user.click(within(dialog).getAllByRole('img', { name: 'minus-circle' })[1]);
+
+    expect(within(dialog).getAllByPlaceholderText('属性值')).toHaveLength(1);
+    expect(within(dialog).getByDisplayValue('keep')).toBeInTheDocument();
+    expect(within(dialog).queryByDisplayValue('remove')).not.toBeInTheDocument();
+    expect(topicServiceMocks.sendTopicMessage).not.toHaveBeenCalled();
+  });
+
   it('blocks duplicate form properties when sending', async () => {
     const user = userEvent.setup({ pointerEventsCheck: 0 });
     mockTopicsList([buildTopics(1)[0]]);
@@ -1549,6 +1903,61 @@ describe('TopicPage', () => {
     expect(groupLink.closest('a')).not.toBeNull();
   });
 
+  it.each([
+    {
+      action: 'rebuild',
+      openButton: /详情/,
+      actionName: /在 Broker 上重建/,
+      failure: '重建 Topic 失败，请检查 Broker 状态后重试',
+      success: 'Topic「topic-01」已在 Broker 上重建',
+    },
+    {
+      action: 'sync',
+      openButton: /同步/,
+      actionName: /同\s*步/,
+      failure: '同步 Topic「topic-01」失败，请检查 Broker 状态后重试',
+      success: 'Topic「topic-01」已同步到 Broker',
+    },
+  ])('keeps $action retryable until the route recheck returns a broker', async (scenario) => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    mockTopicsList(buildTopics(1));
+    topicServiceMocks.getTopicRoutes
+      .mockReset()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([healthyBrokerRoute]);
+    renderWithProviders();
+
+    await screen.findByText('topic-01');
+    await user.click(screen.getByRole('button', { name: scenario.openButton }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(await within(dialog).findByRole('button', { name: scenario.actionName }));
+
+    expect(await screen.findByText(scenario.failure)).toBeInTheDocument();
+    expect(screen.queryByText(scenario.success)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('已同步')).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: scenario.actionName })).toBeEnabled(),
+    );
+
+    await user.click(within(dialog).getByRole('button', { name: scenario.actionName }));
+
+    expect(await screen.findByText(scenario.success)).toBeInTheDocument();
+    expect(topicServiceMocks.createTopic).toHaveBeenCalledTimes(2);
+    expect(topicServiceMocks.getTopicRoutes).toHaveBeenLastCalledWith(
+      'topic-01',
+      'instance-proxy-1',
+    );
+    if (scenario.action === 'sync') {
+      expect(within(dialog).getByText('已同步')).toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: scenario.actionName })).toBeDisabled();
+    } else {
+      expect(
+        within(dialog).queryByRole('button', { name: scenario.actionName }),
+      ).not.toBeInTheDocument();
+    }
+  });
+
   it('keeps a reopened sync modal owned by its newest route check', async () => {
     const user = userEvent.setup({ pointerEventsCheck: 0 });
     let resolveFirst!: (routes: BrokerRoute[]) => void;
@@ -1652,5 +2061,122 @@ describe('TopicPage', () => {
     expect(
       await screen.findByText(/当前列表中的 1 个 Topic 在 Broker 上均有路由/),
     ).toBeInTheDocument();
+  });
+
+  it('shows the Lite child-session blast radius before deleting a Lite parent', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    liteTopicApiMocks.queryLiteTopicList
+      .mockReset()
+      .mockResolvedValue([
+        { namespace: 'default', topicPattern: 'topic-01', topicCount: 12, consumerCount: 3 },
+      ]);
+    mockTopicsList([{ ...buildTopics(1)[0], type: 'LITE' }]);
+    topicServiceMocks.deleteTopic.mockResolvedValue(undefined);
+    renderWithProviders();
+
+    const row = await screen.findByRole('row', { name: /topic-01/ });
+    await user.click(within(row).getByRole('button', { name: /删除/ }));
+
+    // A Lite parent delete cascades to its child Lite sessions on the broker, so the
+    // confirm dialog has to say how many sessions and bound consumer groups ride along.
+    await screen.findByText(/是 Lite 父主题/);
+    expect(liteTopicApiMocks.queryLiteTopicList).toHaveBeenCalledWith('topic-01');
+    expect(screen.getByText(/级联删除/)).toBeInTheDocument();
+    expect(screen.getByText(/子 Lite 会话 12 个/)).toBeInTheDocument();
+    expect(screen.getByText(/绑定消费组 3 个/)).toBeInTheDocument();
+    expect(screen.getByText(/绑定消费组不会被删除/)).toBeInTheDocument();
+
+    const dialog = screen.getByText(/是 Lite 父主题/).closest('.ant-modal') as HTMLElement;
+    await user.click(within(dialog).getByRole('button', { name: /删\s*除/ }));
+    await waitFor(() =>
+      expect(topicServiceMocks.deleteTopic).toHaveBeenCalledWith('topic-01', 'instance-proxy-1'),
+    );
+  });
+
+  it('keeps the plain delete confirm for non-Lite topics', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    liteTopicApiMocks.queryLiteTopicList.mockReset().mockResolvedValue([]);
+    mockTopicsList(buildTopics(1));
+    topicServiceMocks.deleteTopic.mockResolvedValue(undefined);
+    renderWithProviders();
+
+    const row = await screen.findByRole('row', { name: /topic-01/ });
+    await user.click(within(row).getByRole('button', { name: /删除/ }));
+
+    // Nothing cascades on a normal topic, so the dialog must not borrow the Lite
+    // warning - and must not pay for a Lite summary lookup it will not show.
+    expect(await screen.findByText(/确定要删除 Topic「topic-01」/)).toBeInTheDocument();
+    expect(liteTopicApiMocks.queryLiteTopicList).not.toHaveBeenCalled();
+    expect(screen.queryByText(/是 Lite 父主题/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/级联删除/)).not.toBeInTheDocument();
+  });
+
+  it('warns about Lite parents in the batch delete confirm', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    liteTopicApiMocks.queryLiteTopicList.mockReset().mockResolvedValue([]);
+    const [normalTopic, firstLite, secondLite] = buildTopics(3);
+    mockTopicsList([normalTopic, { ...firstLite, type: 'LITE' }, { ...secondLite, type: 'LITE' }]);
+    renderWithProviders();
+
+    expect(await screen.findByText('topic-01')).toBeInTheDocument();
+    await user.click(
+      within(screen.getByText('topic-02').closest('tr') as HTMLElement).getByRole('checkbox'),
+    );
+    await user.click(
+      within(screen.getByText('topic-03').closest('tr') as HTMLElement).getByRole('checkbox'),
+    );
+    await user.click(screen.getByRole('button', { name: /删除 \(2\)$/ }));
+
+    // Batch deleting Lite parents cascades just like the single delete, so the
+    // confirm dialog has to surface it before the rows are gone.
+    expect(await screen.findByText(/包含 2 个 Lite 父主题/)).toBeInTheDocument();
+    expect(screen.getByText(/级联删除/)).toBeInTheDocument();
+    expect(screen.getByText(/绑定消费组不会被删除/)).toBeInTheDocument();
+  });
+
+  it('keeps the Lite cascade warning for a selected parent that fell out of the current page', async () => {
+    // The batch delete submits every selected name, but a reload (create, import or a
+    // single delete) reshuffles the server-paginated rows and can push a selected Lite
+    // parent off the page while its name stays selected. The warning has to count it
+    // from what was checked, not from the rows that happen to be visible now.
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    liteTopicApiMocks.queryLiteTopicList.mockReset().mockResolvedValue([]);
+    const [normalTopic, liteParent] = buildTopics(2);
+    const liteRow = { ...liteParent, type: 'LITE' };
+    const replacement = buildTopics(3)[2];
+    let call = 0;
+    topicServiceMocks.listTopicsPage.mockImplementation(async () => {
+      call += 1;
+      return call === 1
+        ? { items: [normalTopic, liteRow], total: 2, page: 1, size: 20 }
+        : // The reload after the single delete returns a page without the selected
+          // parent, as a name that shifted to another page would.
+          { items: [replacement], total: 1, page: 1, size: 20 };
+    });
+    topicServiceMocks.deleteTopic.mockResolvedValue(undefined);
+    renderWithProviders();
+
+    expect(await screen.findByText('topic-02')).toBeInTheDocument();
+    await user.click(
+      within(screen.getByText('topic-02').closest('tr') as HTMLElement).getByRole('checkbox'),
+    );
+    expect(screen.getByRole('button', { name: /删除 \(1\)$/ })).toBeInTheDocument();
+
+    const normalRow = screen.getByText('topic-01').closest('tr') as HTMLElement;
+    await user.click(within(normalRow).getByRole('button', { name: /删除/ }));
+    const dialog = (await screen.findByText(/确定要删除 Topic「topic-01」/)).closest(
+      '.ant-modal',
+    ) as HTMLElement;
+    await user.click(within(dialog).getByRole('button', { name: /删\s*除/ }));
+
+    await waitFor(() =>
+      expect(topicServiceMocks.deleteTopic).toHaveBeenCalledWith('topic-01', 'instance-proxy-1'),
+    );
+    await waitFor(() => expect(screen.queryByText('topic-02')).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: /删除 \(1\)$/ })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /删除 \(1\)$/ }));
+    expect(await screen.findByText(/包含 1 个 Lite 父主题/)).toBeInTheDocument();
+    expect(screen.getByText(/绑定消费组不会被删除/)).toBeInTheDocument();
   });
 });

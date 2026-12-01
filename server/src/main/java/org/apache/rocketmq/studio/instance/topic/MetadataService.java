@@ -41,10 +41,13 @@ import org.apache.rocketmq.studio.provider.apache.MetadataProvider;
 import org.apache.rocketmq.studio.common.domain.PageResult;
 import org.apache.rocketmq.studio.common.domain.enums.InstanceVendor;
 import org.apache.rocketmq.studio.common.domain.enums.SubscriptionMode;
+import org.apache.rocketmq.studio.common.domain.enums.TopicType;
 import org.apache.rocketmq.studio.common.exception.BusinessException;
 import org.apache.rocketmq.studio.common.util.CsvUtil;
 import org.apache.rocketmq.studio.common.util.MessagePropertyDisplay;
+import org.apache.rocketmq.studio.common.util.Pagination;
 import org.apache.rocketmq.studio.common.util.SystemTopicFilter;
+import org.apache.rocketmq.studio.common.util.TextBounds;
 import org.apache.rocketmq.studio.instance.group.CreateConsumerGroupDTO;
 import org.apache.rocketmq.studio.instance.group.ImportConsumerGroupsResultVO;
 import org.springframework.util.StringUtils;
@@ -58,6 +61,7 @@ import org.apache.rocketmq.studio.instance.message.MessageRecordVO;
 import org.apache.rocketmq.studio.instance.message.MessageService;
 import org.apache.rocketmq.studio.provider.InstanceProvider;
 import org.apache.rocketmq.studio.provider.InstanceProviderRegistry;
+import org.apache.rocketmq.studio.provider.LiteTopicProvider;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -82,6 +86,14 @@ public class MetadataService {
 
     private static final int MAX_PAGE_SIZE = 100;
 
+    /**
+     * Widths of the registration columns the topic and group write paths store their text in:
+     * {@code rmq_instance_topic.name}, {@code rmq_instance_topic.remark} and
+     * {@code rmq_instance_group.name} are all {@code VARCHAR(255)}.
+     */
+    static final int MAX_REGISTRATION_NAME_CODE_POINTS = 255;
+    static final int MAX_TOPIC_REMARK_CODE_POINTS = 255;
+
     private final MetadataProvider metadataProvider;
     private final AdminClient adminClient;
     private final InstanceProviderRegistry providerRegistry;
@@ -90,6 +102,7 @@ public class MetadataService {
     private final MessageService messageService;
     private final RuntimeAdminClientResolver runtimeAdminClientResolver;
     private final ResourceOwnershipGuard ownershipGuard;
+    private final LiteTopicProvider liteTopicProvider;
 
     /**
      * Canonicalizes registered instance names and legacy numeric IDs, while preserving physical
@@ -169,6 +182,7 @@ public class MetadataService {
         }
         String target = requireWriteInstance(instanceId, new Resource(Kind.TOPIC, topic.getName()), false);
         topic.setInstanceId(target);
+        guardLiteCreate(target, topic);
         InstanceProvider provider = resolve(target);
         return executeWithAudit(provider, Operation.CREATE_TOPIC, ResourceType.TOPIC, topic.getName(),
                 target, topicDetail(topic), () -> importing
@@ -181,6 +195,10 @@ public class MetadataService {
 
     public TopicVO updateTopic(String instanceId, TopicVO topic) {
         requireTopic(topic);
+        if (topic.getLiteTtlMinutes() != null) {
+            throw new BusinessException(400,
+                    "liteTtlMinutes is create-only; use the LiteTopic TTL extension to change it");
+        }
         String target = requireWriteInstance(instanceId, new Resource(Kind.TOPIC, topic.getName()), false);
         topic.setInstanceId(target);
         guardImmutableType(target, topic);
@@ -199,6 +217,47 @@ public class MetadataService {
                 throw new BusinessException(400, "topic message type is immutable");
             }
         });
+    }
+
+    /**
+     * A Lite parent topic is created through the generic topic dialog. Its TTL is the create-time
+     * {@code lite.topic.expiration} attribute in minutes, the {@code '$'} name separator is
+     * reserved for the implicit {@code %LMQ%$parent$liteTopic} children, and the write needs an
+     * Apache-vendor instance on a lite-capable cluster.
+     *
+     * <p>The instance gate mirrors {@link LiteTopicService#extendTTL}. A cloud OpenAPI has no
+     * {@code lite.topic.expiration} equivalent, so a LITE parent created there would keep the
+     * broker's own {@code -1} (never expire) default and stay outside that vendor's control plane.
+     *
+     * <p>{@code instanceId} is the canonical name resolved by {@code requireWriteInstance}, so the
+     * guard sees the same instance the write is about to target.
+     */
+    private void guardLiteCreate(String instanceId, TopicVO topic) {
+        if (topic.getLiteTtlMinutes() != null && topic.getType() != TopicType.LITE) {
+            throw new BusinessException(400, "liteTtlMinutes is only accepted when type is LITE");
+        }
+        if (topic.getLiteTtlMinutes() != null
+                && (topic.getLiteTtlMinutes() < 1
+                        || topic.getLiteTtlMinutes() > LiteTopicProvider.MAX_LITE_TTL_MINUTES)) {
+            throw new BusinessException(400, "liteTtlMinutes must be between 1 and 43200");
+        }
+        if (topic.getType() != TopicType.LITE) {
+            return;
+        }
+        if (topic.getName().contains("$")) {
+            throw new BusinessException(400,
+                    "Lite parent topic name must not contain '$': '$' separates the parent topic from its lite topics");
+        }
+        InstanceVO instance = ownershipGuard.requireInstance(instanceId);
+        ownershipGuard.requireSupportedProvider(instance);
+        if (!liteTopicProvider.isSupported()) {
+            throw new BusinessException(LiteTopicProvider.NOT_IMPLEMENTED, LiteTopicProvider.UNSUPPORTED);
+        }
+        if (topic.getLiteTtlMinutes() == null) {
+            // The broker treats a missing or non-positive lite.topic.expiration as "never expire",
+            // so an omitted TTL is filled with the console default rather than forwarded as-is.
+            topic.setLiteTtlMinutes(LiteTopicProvider.DEFAULT_LITE_TTL_MINUTES);
+        }
     }
 
     public void deleteTopic(String name) {
@@ -353,7 +412,7 @@ public class MetadataService {
         if (retrySourceTopic != null && !retrySourceTopic.equals(original.getTopic())) {
             resources.add(ownershipGuard.topicResource(retrySourceTopic));
         }
-        resources.forEach(resource -> ownershipGuard.check(instance, resource, true));
+        resources.forEach(resource -> ownershipGuard.checkOwnerInDomain(instance, resource, true));
         return ownershipGuard.withOwned(instance, resources, () -> sendMessage(request, retrySourceTopic));
     }
 
@@ -504,14 +563,51 @@ public class MetadataService {
 
     public PageResult<ConsumerGroupVO> listConsumerGroupsPage(String instanceId, String clusterId, String search,
                                                               int page, int pageSize) {
+        return listConsumerGroupsPage(instanceId, clusterId, search, null, page, pageSize);
+    }
+
+    public PageResult<ConsumerGroupVO> listConsumerGroupsPage(String instanceId, String clusterId, String search,
+                                                              String subscriptionMode, int page, int pageSize) {
         validatePagination(page, pageSize);
         instanceId = normalizeInstanceId(instanceId);
+        String normalizedMode = normalizeSubscriptionMode(subscriptionMode);
         if (!StringUtils.hasText(instanceId) && StringUtils.hasText(clusterId)) {
+            // Legacy cluster-scoped read without an instance: filter the mode over the full
+            // inventory so the total describes the filtered result set, not one filtered page.
+            if (normalizedMode != null) {
+                List<ConsumerGroupVO> groups = metadataProvider.listConsumerGroups(
+                        normalizeFilter(clusterId), normalizeFilter(search)).stream()
+                        .filter(group -> group.getSubscriptionMode() != null
+                                && normalizedMode.equals(group.getSubscriptionMode().name()))
+                        .toList();
+                long offset = Pagination.pageOffset(page, pageSize);
+                int from = (int) Math.min(offset, groups.size());
+                int to = from + (int) Math.min(pageSize, groups.size() - from);
+                return PageResult.of(groups.subList(from, to), groups.size(), page, pageSize);
+            }
             return metadataProvider.listConsumerGroupsPage(normalizeFilter(clusterId),
                     normalizeFilter(search), page, pageSize);
         }
         return resolve(instanceId).listConsumerGroupsPage(instanceId, normalizeFilter(clusterId),
-                normalizeFilter(search), page, pageSize);
+                normalizeFilter(search), normalizedMode, page, pageSize);
+    }
+
+    /**
+     * Canonicalises the requested mode so the in-memory path over a full inventory and the SQL
+     * path over the page agree on the same spelling; an unknown value is passed through and simply
+     * matches nothing on both.
+     */
+    private static String normalizeSubscriptionMode(String subscriptionMode) {
+        if (!StringUtils.hasText(subscriptionMode) || "ALL".equals(subscriptionMode.trim())) {
+            return null;
+        }
+        String trimmed = subscriptionMode.trim();
+        for (SubscriptionMode mode : SubscriptionMode.values()) {
+            if (mode.name().equalsIgnoreCase(trimmed)) {
+                return mode.name();
+            }
+        }
+        return trimmed;
     }
 
 
@@ -550,9 +646,10 @@ public class MetadataService {
     }
 
     public List<ConsumerGroupVO> consumerGroupConfigurations(String instanceId, String name) {
-        List<ConsumerGroupVO> groups = listConsumerGroups(instanceId, null, name).stream()
-                .filter(group -> name.equals(group.getName())).toList();
-        if (groups.isEmpty()) throw new BusinessException(404, "Consumer group not found: " + name);
+        String groupName = requireName(name, "consumer group name");
+        List<ConsumerGroupVO> groups = listConsumerGroups(instanceId, null, groupName).stream()
+                .filter(group -> groupName.equals(group.getName())).toList();
+        if (groups.isEmpty()) throw new BusinessException(404, "Consumer group not found: " + groupName);
         return groups;
     }
 
@@ -616,6 +713,7 @@ public class MetadataService {
             throw new BusinessException(400, "Group request is required");
         }
         group.setName(requireName(group.getName(), "groupName"));
+        requireRegistrationText(group.getName(), MAX_REGISTRATION_NAME_CODE_POINTS, "groupName");
         String target = requireWriteInstance(instanceId, new Resource(Kind.GROUP, group.getName()),
                 Operation.UPDATE_GROUP.equals(operation));
         group.setInstanceId(target);
@@ -747,6 +845,8 @@ public class MetadataService {
             throw new BusinessException(400, "Topic request is required");
         }
         topic.setName(requireName(topic.getName(), "topicName"));
+        requireRegistrationText(topic.getName(), MAX_REGISTRATION_NAME_CODE_POINTS, "topicName");
+        requireRegistrationText(topic.getRemark(), MAX_TOPIC_REMARK_CODE_POINTS, "remark");
     }
 
     private String requireWriteInstance(String instanceId, Resource resource, boolean required) {
@@ -754,15 +854,27 @@ public class MetadataService {
         InstanceVO instance = ownershipGuard.requireInstance(instanceId);
         // Ownership guard applies to open-source Apache instances only; cloud calls are isolated by their own instance id.
         if (instance.getVendor() == null || instance.getVendor() == InstanceVendor.APACHE) {
-            ownershipGuard.check(instance, resource, required);
+            if (required) {
+                ownershipGuard.checkOwnerInDomain(instance, resource, true);
+            }
             ownershipGuard.requireSupportedProvider(instance);
         }
         return instance.getName();
     }
 
+    /**
+     * Single funnel for every send and redelivery, ahead of the provider dispatch, so the empty-body
+     * contract holds for cloud vendors too and for DTOs built internally (a stored message may carry a
+     * {@code null} body) rather than only for HTTP requests that bean validation already screens.
+     */
     private void requireSendMessageRequest(SendMessageDTO request) {
         if (request == null) {
             throw new BusinessException(400, "Topic send message request is required");
+        }
+        // isEmpty(), deliberately not requireName/hasText: a whitespace-only body such as " \t\n" is a
+        // legitimate payload and must reach the broker verbatim instead of being rejected or trimmed.
+        if (request.getBody() == null || request.getBody().isEmpty()) {
+            throw new BusinessException(400, "body must not be empty");
         }
     }
 
@@ -812,10 +924,10 @@ public class MetadataService {
                 .build();
     }
 
-    public String exportConsumerGroups(String instanceId, String search, String subscriptionMode,
+    public String exportConsumerGroups(String instanceId, String clusterId, String search, String subscriptionMode,
                                        List<String> names) {
         instanceId = normalizeInstanceId(instanceId);
-        List<ConsumerGroupVO> groups = new ArrayList<>(listConsumerGroups(instanceId, null, search));
+        List<ConsumerGroupVO> groups = new ArrayList<>(listConsumerGroups(instanceId, clusterId, search));
         Set<String> selectedNames = new HashSet<>(names == null ? List.of() : names);
         if (!selectedNames.isEmpty()) {
             groups.removeIf(group -> !selectedNames.contains(group.getName()));
@@ -913,9 +1025,9 @@ public class MetadataService {
                 .build();
     }
 
-    public String exportTopics(String instanceId, String type, String search, List<String> names) {
+    public String exportTopics(String instanceId, String clusterId, String type, String search, List<String> names) {
         instanceId = normalizeInstanceId(instanceId);
-        List<TopicVO> topics = new ArrayList<>(listTopics(instanceId, null, type, search));
+        List<TopicVO> topics = new ArrayList<>(listTopics(instanceId, clusterId, type, search));
         Set<String> selectedNames = new HashSet<>(names == null ? List.of() : names);
         if (!selectedNames.isEmpty()) {
             topics.removeIf(topic -> !selectedNames.contains(topic.getName()));
@@ -948,6 +1060,18 @@ public class MetadataService {
             throw new BusinessException(400, fieldName + " is required");
         }
         return value.trim();
+    }
+
+    /**
+     * Bounds a value to the width of the registration column that stores it. Letting a longer value
+     * through does not store it: MySQL rejects the write, so the caller would receive a 500 from the
+     * persistence layer instead of the validation error the surrounding paths already return.
+     * Counted in code points, the unit MySQL counts a {@code varchar} in.
+     */
+    private static void requireRegistrationText(String value, int maxCodePoints, String fieldName) {
+        if (TextBounds.codePointCount(value) > maxCodePoints) {
+            throw new BusinessException(400, fieldName + " must not exceed " + maxCodePoints + " characters");
+        }
     }
 
     private String topicDetail(TopicVO topic) {

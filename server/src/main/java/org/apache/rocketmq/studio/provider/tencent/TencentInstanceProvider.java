@@ -61,6 +61,7 @@ import org.apache.rocketmq.studio.common.util.SubscriptionConsistency;
 import org.apache.rocketmq.studio.common.util.SubscriptionFilterModes;
 import org.apache.rocketmq.studio.instance.InstanceRepository;
 import org.apache.rocketmq.studio.instance.InstanceVO;
+import org.apache.rocketmq.studio.provider.apache.ConsumerLagResolver;
 import org.apache.rocketmq.studio.instance.group.ConsumerGroupVO;
 import org.apache.rocketmq.studio.instance.group.QueueProgressVO;
 import org.apache.rocketmq.studio.instance.group.SubscriptionEntryVO;
@@ -315,6 +316,15 @@ public class TencentInstanceProvider implements InstanceProvider {
         return PageResult.of(topics.subList(from, to), total, page, pageSize);
     }
 
+    private static PageResult<ConsumerGroupVO> paginateConsumerGroups(List<ConsumerGroupVO> groups,
+                                                                        int page, int pageSize) {
+        int total = groups.size();
+        long offset = Pagination.pageOffset(page, pageSize);
+        int from = (int) Math.min(offset, total);
+        int to = from + (int) Math.min(pageSize, total - from);
+        return PageResult.of(groups.subList(from, to), total, page, pageSize);
+    }
+
     /**
      * DescribeTopicList does not expose creation/update timestamps, so resolve them per-topic
      * from DescribeTopic. Kept off the cheap count path to avoid N+1 calls for instance listings.
@@ -406,25 +416,30 @@ public class TencentInstanceProvider implements InstanceProvider {
         List<TopicConsumerVO> consumers = new ArrayList<>();
         long fetchedSubscriptions = 0L;
         for (int page = 0; page < MAX_PAGES; page++) {
+            long offset = (long) page * CONSUMER_PAGE_SIZE;
             DescribeTopicRequest request = new DescribeTopicRequest();
             request.setInstanceId(context.cloudInstanceId());
             request.setTopic(topicName);
-            request.setOffset((long) page * CONSUMER_PAGE_SIZE);
+            request.setOffset(offset);
             request.setLimit((long) CONSUMER_PAGE_SIZE);
             DescribeTopicResponse response = clientFactory.call(context.credentialId(), context.regionId(),
                     client -> client.DescribeTopic(request));
             SubscriptionData[] data = response == null ? null : response.getSubscriptionData();
-            if (data == null || data.length == 0) {
+            Long subscriptionCount = response == null ? null : response.getSubscriptionCount();
+            int returned = data == null ? 0 : data.length;
+            // DescribeTopic pages with CONSUMER_PAGE_SIZE, which matches the PAGE_SIZE the shared
+            // completeness guard compares against.
+            requireCompletePage("topic consumer", offset, returned, subscriptionCount);
+            if (returned == 0) {
                 break;
             }
-            fetchedSubscriptions += data.length;
+            fetchedSubscriptions += returned;
             for (SubscriptionData subscription : data) {
                 if (subscription != null) {
                     consumers.add(toTopicConsumer(subscription));
                 }
             }
-            Long subscriptionCount = response.getSubscriptionCount();
-            if (data.length < CONSUMER_PAGE_SIZE
+            if (returned < CONSUMER_PAGE_SIZE
                     || subscriptionCount != null && fetchedSubscriptions >= subscriptionCount) {
                 break;
             }
@@ -435,6 +450,47 @@ public class TencentInstanceProvider implements InstanceProvider {
     @Override
     public List<ConsumerGroupVO> listConsumerGroups(String instanceId, String search) {
         return listConsumerGroups(instanceId, search, true);
+    }
+
+    @Override
+    public PageResult<ConsumerGroupVO> listConsumerGroupsPage(String instanceId, String search,
+                                                               int page, int pageSize) {
+        // Tencent does not expose a server-side consumer-group name filter. Keep the existing
+        // filtered-list semantics for searches, but use the native page for the common unfiltered
+        // inventory path so a page request does not scan and enrich the entire group inventory.
+        if (StringUtils.hasText(search)) {
+            return paginateConsumerGroups(listConsumerGroups(instanceId, search), page, pageSize);
+        }
+
+        Context context = resolve(instanceId);
+        long offset = Pagination.pageOffset(page, pageSize);
+        DescribeConsumerGroupListRequest request = new DescribeConsumerGroupListRequest();
+        request.setInstanceId(context.cloudInstanceId());
+        request.setOffset(offset);
+        request.setLimit((long) pageSize);
+        DescribeConsumerGroupListResponse response = clientFactory.call(context.credentialId(), context.regionId(),
+                client -> client.DescribeConsumerGroupList(request));
+        Long totalCount = response == null ? null : response.getTotalCount();
+        if (totalCount == null || totalCount < 0L) {
+            return paginateConsumerGroups(listConsumerGroups(instanceId, search), page, pageSize);
+        }
+        ConsumeGroupItem[] data = response.getData();
+        int returned = data == null ? 0 : data.length;
+        if (Pagination.isIncompletePage(offset, returned, pageSize, totalCount)) {
+            throw new BusinessException(502, "Tencent Cloud returned an incomplete consumer group page");
+        }
+        List<ConsumerGroupVO> groups = new ArrayList<>();
+        if (data != null) {
+            for (ConsumeGroupItem item : data) {
+                if (item == null) {
+                    continue;
+                }
+                ConsumerGroupVO group = toConsumerGroup(item, instanceId);
+                enrichConsumerGroupDetail(context, group);
+                groups.add(group);
+            }
+        }
+        return PageResult.of(groups, totalCount, page, pageSize);
     }
 
     private List<ConsumerGroupVO> listConsumerGroups(String instanceId, String search, boolean enrichTimes) {
@@ -493,6 +549,14 @@ public class TencentInstanceProvider implements InstanceProvider {
             if (StringUtils.hasText(response.getConsumeModel())) {
                 group.setConsumeType(toConsumeType(response.getConsumeModel()));
             }
+            // The detail response carries the two numbers the list cannot see. A missing or
+            // negative value stays unavailable instead of turning into a measured zero.
+            Long consumerNum = response.getConsumerNum();
+            group.setOnlineInstances(consumerNum == null || consumerNum < 0L
+                    ? UNKNOWN_ONLINE_INSTANCES : toInt(consumerNum));
+            Long consumerLag = response.getConsumerLag();
+            group.setTotalLag(consumerLag == null || consumerLag < 0L
+                    ? ConsumerLagResolver.UNKNOWN : consumerLag);
         } catch (BusinessException ignored) {
             // A single group detail lookup failure should not fail the whole list.
         }
@@ -858,7 +922,8 @@ public class TencentInstanceProvider implements InstanceProvider {
                 .bornHost(response.getProducerAddr())
                 .properties(properties)
                 .propertiesTruncated(false)
-                .size(0)
+                // DescribeMessage/MessageItem carry no body size; report the unknown sentinel instead of a fabricated zero.
+                .size(MessageRecordVO.UNKNOWN_SIZE)
                 .build();
     }
 
@@ -878,7 +943,8 @@ public class TencentInstanceProvider implements InstanceProvider {
                 .bornHost(item.getProducerAddr())
                 .properties(Collections.emptyMap())
                 .propertiesTruncated(false)
-                .size(0)
+                // DescribeMessage/MessageItem carry no body size; report the unknown sentinel instead of a fabricated zero.
+                .size(MessageRecordVO.UNKNOWN_SIZE)
                 .build();
     }
 
@@ -1024,7 +1090,9 @@ public class TencentInstanceProvider implements InstanceProvider {
         }
         return TopicConsumerVO.builder()
                 .group(subscription.getConsumerGroup())
-                .consumeType(toConsumeType(subscription.getConsumeType(), messageModel))
+                // ConsumeType is the vendor's consumption mechanism (PUSH/PULL/POP); the
+                // subscription model the contract carries is MessageModel.
+                .consumeType(toConsumeType(messageModel, subscription.getConsumeType()))
                 .messageModel(messageModel)
                 .diffTotal(subscription.getConsumerLag() == null ? 0L : subscription.getConsumerLag())
                 .build();
@@ -1045,6 +1113,11 @@ public class TencentInstanceProvider implements InstanceProvider {
         group.setRetryMaxTimes(toInt(item.getMaxRetryTimes()));
         group.setSubscribedTopics(java.util.List.of());
         group.setInstances(java.util.List.of());
+        // DescribeConsumerGroupList carries neither the online client count nor the backlog;
+        // enrichConsumerGroupDetail fills both from the detail response it already fetches. Until
+        // then they are unavailable, not the 0 the VO defaults would render as a measurement.
+        group.setOnlineInstances(UNKNOWN_ONLINE_INSTANCES);
+        group.setTotalLag(ConsumerLagResolver.UNKNOWN);
         return group;
     }
 
@@ -1116,6 +1189,9 @@ public class TencentInstanceProvider implements InstanceProvider {
                 || deliveryOrderType.toUpperCase(Locale.ROOT).contains("ORDER"));
     }
 
+    /** The online client count is unavailable; the console renders a negative count as "unknown". */
+    private static final int UNKNOWN_ONLINE_INSTANCES = -1;
+
     private static int toInt(Long value) {
         if (value == null || value <= 0L) {
             return 0;
@@ -1155,8 +1231,11 @@ public class TencentInstanceProvider implements InstanceProvider {
         }
     }
 
-    private static ConsumeType toConsumeType(String consumeType, String messageModel) {
-        String value = StringUtils.hasText(consumeType) ? consumeType : messageModel;
+    private static ConsumeType toConsumeType(String messageModel, String consumeType) {
+        // Tencent's ConsumeType is the consumption mechanism (PUSH/PULL/POP) and never carries the
+        // subscription model, so MessageModel is the one to read; the mechanism stays as the fallback
+        // for rows that only report it.
+        String value = StringUtils.hasText(messageModel) ? messageModel : consumeType;
         if (!StringUtils.hasText(value)) {
             return null;
         }

@@ -16,7 +16,7 @@
  */
 
 import { useCallback, useEffect, useState, useMemo, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Alert,
   Table,
@@ -59,6 +59,7 @@ import PageHeader from '../../components/PageHeader';
 import InfoBanner from '../../components/InfoBanner';
 import { InstanceSelect } from '../../components/InstanceSelect';
 import TopicConfigComparisonModal from '../../components/TopicConfigComparisonModal';
+import ResourceRuleHelp from '../../components/ResourceRuleHelp';
 import { useLang } from '../../i18n/LangContext';
 import { TOPIC_TYPE_MAP, CLUSTER_TYPE_MAP } from '../../constants/theme';
 import type { Topic, BrokerRoute, ConsumerGroupInfo, TopicConsumerPage } from '../../api/metadata';
@@ -68,6 +69,7 @@ import {
   deleteTopic,
   exportTopics,
   getTopicConsumerPage,
+  getTopicFeatures,
   getTopicRoutes,
   importTopics,
   listTopicsPage,
@@ -76,6 +78,7 @@ import {
 } from '../../services/topicService';
 import { useInstanceFilter } from '../../hooks/useInstanceFilter';
 import type { Instance } from '../../api/instance';
+import { queryLiteTopicList, type LiteTopicItem } from '../../api/liteTopic';
 import {
   parseCsvTable,
   RESOURCE_NAME_MAX_LENGTH,
@@ -143,6 +146,14 @@ const TOPIC_TYPE_CARDS = [
     desc: '轻量级主题，资源开销更低，适用于大规模轻量消息场景。',
   },
 ];
+
+// MIXED is only selectable when the deployment opts in: a broker reports that type only with
+// enableMixedMessageType=true, and older clusters keep resolving it to NORMAL server-side.
+const MIXED_TYPE_CARD = {
+  value: 'MIXED',
+  label: '混合消息',
+  desc: '同一主题内可同时承载普通、顺序、延迟、事务等消息，需要 Broker 开启 enableMixedMessageType。',
+};
 
 // ─── Perm label ───────────────────────────────────────────────────
 const PERM_LABEL: Record<string, string> = { RW: '读写', RO: '只读', WO: '只写' };
@@ -293,6 +304,7 @@ const TopicPageContent = ({
 }: TopicPageContentProps) => {
   const { t } = useLang();
   const navigate = useNavigate();
+  const location = useLocation();
   const isCloudInstance =
     selectedInstance?.vendor === 'ALIYUN' || selectedInstance?.vendor === 'TENCENT';
   const canSendTestMessage = (topic: Topic) => !isCloudInstance || topic.type === 'NORMAL';
@@ -314,8 +326,15 @@ const TopicPageContent = ({
     {},
   );
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  // Type of every row this page has shown, keyed by name. The batch delete submits every
+  // selected name, and a reload (create, import, single delete) reshuffles the
+  // server-paginated rows: a selected row can leave the page while its name stays
+  // selected. The Lite cascade warning has to count those too, so remember the type
+  // where it was seen instead of re-deriving it from the rows visible right now.
+  const topicTypesByName = useRef(new Map<string, string>());
   const [searchText, setSearchText] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
+  const [mixedTypeEnabled, setMixedTypeEnabled] = useState(false);
   const [tablePage, setTablePage] = useState(1);
   const [tablePageSize, setTablePageSize] = useState(20);
   const [detailModalOpen, setDetailModalOpen] = useState(false);
@@ -337,6 +356,21 @@ const TopicPageContent = ({
   // 队列数提示要跟着输入值走（用户约定 2026-10-16：写死的「8 个队列」不随值变化是错的）
   const createWriteQueues = Form.useWatch('writeQueues', form);
   const createReadQueues = Form.useWatch('readQueues', form);
+
+  // The LiteTopic page's "Create Lite parent" action lands here with LITE preselected and
+  // opens this same create dialog; the state is cleared so refresh/back cannot reopen it.
+  // The handoff is consumed on a microtask (same shape as useDraftHandoff) so the dialog opens
+  // outside the effect pass instead of stacking renders on it.
+  useEffect(() => {
+    const state = location.state as { createType?: string } | null;
+    if (state?.createType !== 'LITE') return;
+    void Promise.resolve().then(() => {
+      form.setFieldsValue({ type: 'LITE', liteTtlMinutes: 1440 });
+      setEditingTopic(null);
+      setModalOpen(true);
+      navigate('.', { replace: true, state: {} });
+    });
+  }, [location.state, form, navigate]);
   const [sendModalOpen, setSendModalOpen] = useState(false);
   const [sendTopic, setSendTopic] = useState<Topic | null>(null);
   const [sending, setSending] = useState(false);
@@ -369,6 +403,8 @@ const TopicPageContent = ({
   useEffect(
     () => () => {
       syncRequestIdRef.current += 1;
+      detailRequestIdRef.current += 1;
+      consumersRequestIdRef.current += 1;
     },
     [],
   );
@@ -441,11 +477,41 @@ const TopicPageContent = ({
     };
   }, [selectedInstanceId, tablePage, tablePageSize, loadTopicPage]);
 
+  // MIXED is only offered when the deployment opts in: a broker reports that type only with
+  // enableMixedMessageType=true, and older clusters keep resolving it to NORMAL server-side.
+  useEffect(() => {
+    let cancelled = false;
+    void getTopicFeatures()
+      .then((features) => {
+        if (!cancelled) setMixedTypeEnabled(features.mixedTypeEnabled);
+      })
+      .catch(() => {
+        // Keep the default filter set when the feature probe is unavailable.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const typeOptions = useMemo(
+    () => (mixedTypeEnabled ? [...TYPE_OPTIONS, { label: '混合', value: 'MIXED' }] : TYPE_OPTIONS),
+    [mixedTypeEnabled],
+  );
+
+  const topicTypeCards = useMemo(
+    () => (mixedTypeEnabled ? [...TOPIC_TYPE_CARDS, MIXED_TYPE_CARD] : TOPIC_TYPE_CARDS),
+    [mixedTypeEnabled],
+  );
+
   // ─── Filtered data ─────────────────────────────────────────────
   const filteredTopics = useMemo(
     () => visibleTopics(topics, selectedInstanceId, searchText, typeFilter),
     [topics, selectedInstanceId, searchText, typeFilter],
   );
+
+  useEffect(() => {
+    for (const topic of topics) topicTypesByName.current.set(topic.name, topic.type);
+  }, [topics]);
 
   const maxTablePage = Math.max(1, Math.ceil(totalTopics / tablePageSize));
   const currentTablePage = Math.min(tablePage, maxTablePage);
@@ -470,6 +536,20 @@ const TopicPageContent = ({
     },
     [selectedInstanceId],
   );
+
+  const changeConsumerPage = (topic: Topic, page: number, pageSize: number) => {
+    const detailRequestId = detailRequestIdRef.current;
+    const request = loadTopicConsumers(topic, page, pageSize);
+    const consumersRequestId = consumersRequestIdRef.current;
+    void request.catch(() => {
+      if (
+        detailRequestId === detailRequestIdRef.current &&
+        consumersRequestId === consumersRequestIdRef.current
+      ) {
+        message.error('Topic 详情加载失败，请稍后重试');
+      }
+    });
+  };
 
   // ─── Open detail modal ────────────────────────────────────────
   const openDetail = useCallback(
@@ -528,6 +608,9 @@ const TopicPageContent = ({
       });
       const routes = await getTopicRoutes(topic.name, instanceId);
       setRoutesByTopic((previous) => ({ ...previous, [topic.name]: routes }));
+      if (routes.length === 0) {
+        throw new Error('Topic route is still missing after broker creation');
+      }
       message.success(`Topic「${topic.name}」已在 Broker 上重建`);
     } catch {
       message.error('重建 Topic 失败，请检查 Broker 状态后重试');
@@ -626,6 +709,9 @@ const TopicPageContent = ({
       });
       const routes = await getTopicRoutes(topic.name, instanceId);
       setRoutesByTopic((previous) => ({ ...previous, [topic.name]: routes }));
+      if (routes.length === 0) {
+        throw new Error('Topic route is still missing after broker creation');
+      }
       setSyncedTopics((previous) => new Set(previous).add(topic.name));
       message.success(`Topic「${topic.name}」已同步到 Broker`);
     } catch {
@@ -652,26 +738,59 @@ const TopicPageContent = ({
       sendForm.setFieldsValue({ topic: topic.name, tag: '', key: '', body: '', properties: [] });
       setSendModalOpen(true);
     } else if (key === 'delete') {
-      modal.confirm({
-        title: '确认删除',
-        content: `确定要删除 Topic「${topic.name}」吗？此操作不可撤销。`,
-        okText: '删除',
-        okType: 'danger',
-        cancelText: '取消',
-        onOk: async () => {
-          try {
-            await deleteTopic(topic.name, selectedInstanceId || undefined);
-            // Drop the deleted row from the selection: a checked row that disappears would
-            // otherwise keep the batch delete armed with a name that no longer exists, and its
-            // failure path re-seeds that same selection - leaving nothing to uncheck.
-            setSelectedRowKeys((previous) => previous.filter((key) => key !== topic.name));
-            await reloadTopicPage();
-            message.success(`Topic「${topic.name}」已删除`);
-          } catch {
-            message.error('删除 Topic 失败，请稍后重试');
-          }
-        },
-      });
+      const openDeleteConfirm = (liteSummary: LiteTopicItem | undefined) => {
+        modal.confirm({
+          title: t('topic.deleteConfirmTitle'),
+          content: (
+            <div>
+              <div>{t('topic.deleteContent', { name: topic.name })}</div>
+              {topic.type === 'LITE' && (
+                <>
+                  <div>{t('topic.liteDeleteWarning', { name: topic.name })}</div>
+                  {liteSummary?.topicCount != null && liteSummary?.consumerCount != null && (
+                    <div>
+                      {t('topic.liteDeleteCounts', {
+                        topicCount: liteSummary.topicCount,
+                        consumerCount: liteSummary.consumerCount,
+                      })}
+                    </div>
+                  )}
+                  <div>{t('topic.liteDeleteGroupNote')}</div>
+                </>
+              )}
+            </div>
+          ),
+          okText: t('common.delete'),
+          okType: 'danger',
+          cancelText: t('common.cancel'),
+          onOk: async () => {
+            try {
+              await deleteTopic(topic.name, selectedInstanceId || undefined);
+              // Drop the deleted row from the selection: a checked row that disappears would
+              // otherwise keep the batch delete armed with a name that no longer exists, and its
+              // failure path re-seeds that same selection - leaving nothing to uncheck.
+              setSelectedRowKeys((previous) => previous.filter((key) => key !== topic.name));
+              await reloadTopicPage();
+              message.success(t('topic.deleteSuccess', { name: topic.name }));
+            } catch {
+              message.error(t('topic.deleteFailed'));
+            }
+          },
+        });
+      };
+      if (topic.type === 'LITE') {
+        // Deleting a Lite parent cascades to its child Lite sessions on the broker, so
+        // surface the blast radius first. The lookup is a fuzzy pattern query - only a
+        // row whose pattern is exactly this parent counts - and a failed lookup must not
+        // block the delete, just leave the counts out.
+        queryLiteTopicList(topic.name)
+          .then((items) =>
+            openDeleteConfirm(items.find((item) => item.topicPattern === topic.name)),
+          )
+          .catch(() => openDeleteConfirm(undefined));
+      } else {
+        openDeleteConfirm(undefined);
+      }
     }
   };
 
@@ -1000,17 +1119,20 @@ const TopicPageContent = ({
     setCreating(true);
     try {
       const values = await form.validateFields();
+      // The Lite TTL is create-only: updates never carry it and non-Lite creates leave it out.
+      const { liteTtlMinutes, ...rest } = values;
       if (editingTopic) {
         const updated = await updateTopic({
-          ...values,
+          ...rest,
           instanceId: selectedInstanceId,
         });
         await reloadTopicPage();
         message.success(`Topic「${updated.name}」更新成功`);
       } else {
         const created = await createTopic({
-          ...values,
+          ...rest,
           instanceId: selectedInstanceId,
+          ...(values.type === 'LITE' ? { liteTtlMinutes } : {}),
         });
         await reloadTopicPage();
         message.success(`Topic「${created.name}」创建成功`);
@@ -1019,8 +1141,13 @@ const TopicPageContent = ({
       setEditingTopic(null);
       form.resetFields();
     } catch (error) {
-      if (!(error && typeof error === 'object' && 'errorFields' in error)) {
-        message.error(editingTopic ? '更新 Topic 失败，请稍后重试' : '创建 Topic 失败，请稍后重试');
+      // 拦截器已弹过的业务错误不重复弹；mock 等未经拦截器的路径显示具体消息
+      const notified = (error as { notified?: boolean } | null)?.notified;
+      if (!(error && typeof error === 'object' && 'errorFields' in error) && !notified) {
+        const detail = error instanceof Error && error.message ? error.message : '';
+        message.error(
+          detail || (editingTopic ? '更新 Topic 失败，请稍后重试' : '创建 Topic 失败，请稍后重试'),
+        );
       }
     } finally {
       createInFlightRef.current = false;
@@ -1293,6 +1420,7 @@ const TopicPageContent = ({
             }}
           />
           <Select
+            data-testid="topic-type-filter"
             placeholder="类型筛选"
             value={typeFilter}
             onChange={(value) => {
@@ -1300,7 +1428,7 @@ const TopicPageContent = ({
               setTypeFilter(value);
               resetTablePage();
             }}
-            options={TYPE_OPTIONS}
+            options={typeOptions}
             style={{ width: 140 }}
           />
         </Space>
@@ -1310,12 +1438,27 @@ const TopicPageContent = ({
               danger
               icon={<DeleteOutlined />}
               onClick={() => {
+                // Count from what was checked, not from the visible rows: the delete below
+                // submits every selected name, and a selected row may have left the page.
+                const liteParentCount = selectedRowKeys.filter(
+                  (key) => topicTypesByName.current.get(String(key)) === 'LITE',
+                ).length;
                 Modal.confirm({
-                  title: '确认批量删除',
-                  content: `确定要删除选中的 ${selectedRowKeys.length} 个 Topic 吗？此操作不可撤销。`,
-                  okText: '删除',
+                  title: t('topic.batchDeleteConfirmTitle'),
+                  content: (
+                    <div>
+                      <div>{t('topic.batchDeleteContent', { count: selectedRowKeys.length })}</div>
+                      {liteParentCount > 0 && (
+                        <>
+                          <div>{t('topic.liteDeleteBatchWarning', { count: liteParentCount })}</div>
+                          <div>{t('topic.liteDeleteGroupNote')}</div>
+                        </>
+                      )}
+                    </div>
+                  ),
+                  okText: t('common.delete'),
                   okType: 'danger',
-                  cancelText: '取消',
+                  cancelText: t('common.cancel'),
                   onOk: async () => {
                     try {
                       const names = selectedRowKeys.map(String);
@@ -1327,16 +1470,19 @@ const TopicPageContent = ({
                       setSelectedRowKeys(failed);
 
                       if (failed.length === 0) {
-                        message.success(`已删除 ${deleted.length} 个 Topic`);
+                        message.success(t('topic.batchDeleteSuccess', { count: deleted.length }));
                       } else if (deleted.length > 0) {
                         message.warning(
-                          `已删除 ${deleted.length} 个 Topic，${failed.length} 个删除失败`,
+                          t('topic.batchDeletePartial', {
+                            deleted: deleted.length,
+                            failed: failed.length,
+                          }),
                         );
                       } else {
-                        message.error(`${failed.length} 个 Topic 删除失败，请稍后重试`);
+                        message.error(t('topic.batchDeleteFailCount', { count: failed.length }));
                       }
                     } catch {
-                      message.error('批量删除 Topic 失败，请稍后重试');
+                      message.error(t('topic.batchDeleteFailed'));
                     }
                   },
                 });
@@ -1443,7 +1589,11 @@ const TopicPageContent = ({
       <Modal
         title={selectedTopic?.name}
         open={detailModalOpen}
-        onCancel={() => setDetailModalOpen(false)}
+        onCancel={() => {
+          detailRequestIdRef.current += 1;
+          consumersRequestIdRef.current += 1;
+          setDetailModalOpen(false);
+        }}
         width={1080}
         destroyOnHidden
         footer={null}
@@ -1489,7 +1639,7 @@ const TopicPageContent = ({
                 showSizeChanger: true,
                 pageSizeOptions: [10, 20, 50, 100],
                 onChange: (page, pageSize) => {
-                  void loadTopicConsumers(selectedTopic, page, pageSize);
+                  changeConsumerPage(selectedTopic, page, pageSize);
                 },
               }}
               size="small"
@@ -1522,11 +1672,21 @@ const TopicPageContent = ({
             readQueues: 8,
             perm: 'RW',
             type: 'NORMAL',
+            liteTtlMinutes: 1440,
           }}
           style={{ marginTop: 16 }}
         >
           <Form.Item
-            label="Topic 名称"
+            label={
+              editingTopic ? (
+                'Topic 名称'
+              ) : (
+                <Space size={4}>
+                  Topic 名称
+                  <ResourceRuleHelp />
+                </Space>
+              )
+            }
             name="name"
             rules={[
               { required: true, message: '请输入 Topic 名称' },
@@ -1547,15 +1707,32 @@ const TopicPageContent = ({
             label="类型"
             name="type"
             rules={[{ required: true }]}
-            extra={TOPIC_TYPE_CARDS.find((c) => c.value === createTopicType)?.desc}
+            extra={topicTypeCards.find((c) => c.value === createTopicType)?.desc}
           >
             <Segmented
               disabled={!!editingTopic}
-              options={TOPIC_TYPE_CARDS.filter((c) => !isCloudInstance || c.value !== 'LITE').map(
-                ({ value, label }) => ({ value, label }),
-              )}
+              options={topicTypeCards
+                .filter((c) => !isCloudInstance || c.value !== 'LITE')
+                .map(({ value, label }) => ({ value, label }))}
             />
           </Form.Item>
+
+          {/* A Lite parent topic's TTL is written at create time and never edited afterwards. */}
+          {createTopicType === 'LITE' && !editingTopic && (
+            <Form.Item
+              label={t('topic.liteTtl')}
+              name="liteTtlMinutes"
+              rules={[{ required: true, message: t('topic.liteTtlRequired') }]}
+              extra={t('topic.liteTtlExtra')}
+            >
+              <InputNumber
+                min={1}
+                max={43200}
+                style={{ width: '100%' }}
+                addonAfter={t('topic.liteTtlUnit')}
+              />
+            </Form.Item>
+          )}
 
           {!isCloudInstance && (
             <>
@@ -1777,8 +1954,13 @@ const TopicPageContent = ({
                         </Form.Item>
                       </Col>
                       <Col span={4}>
-                        <MinusCircleOutlined
-                          style={{ color: '#ff4d4f', fontSize: 18, cursor: 'pointer' }}
+                        <Button
+                          type="text"
+                          htmlType="button"
+                          size="small"
+                          danger
+                          icon={<MinusCircleOutlined style={{ fontSize: 18 }} />}
+                          aria-label={t('topic.removeProp', { index: name + 1 })}
                           onClick={() => remove(name)}
                         />
                       </Col>

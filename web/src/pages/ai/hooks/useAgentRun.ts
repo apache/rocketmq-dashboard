@@ -168,9 +168,14 @@ export function useAgentRun(
   const generationRef = useRef(0);
   const streamRequestIdRef = useRef(0);
   const chatInFlightRef = useRef(false);
+  const runEndedRef = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
   const frameRef = useRef<number | null>(null);
   const runIdRef = useRef<number | null>(null);
+  // Whether the in-flight run was admitted server-side: the `run_started` frame is the proof. A
+  // stream that died before any frame arrived never admitted the run, so the transcript cannot
+  // have gained the user row and the optimistic question must stay on screen.
+  const admittedRef = useRef(false);
   const conversationIdRef = useRef<number | null>(conversationId);
 
   // Callbacks arrive as fresh closures on every render; keeping them in a ref is what lets `send`,
@@ -206,11 +211,13 @@ export function useAgentRun(
 
       switch (event.type) {
         case 'run_started':
+          admittedRef.current = true;
           runIdRef.current = event.runId;
           setRunId(event.runId);
           optionsRef.current.onRunStarted?.(event);
           break;
         case 'run_finished':
+          runEndedRef.current = true;
           setLastStatus(event.status);
           optionsRef.current.onRunFinished?.(event);
           break;
@@ -253,6 +260,7 @@ export function useAgentRun(
       if (abortControllerRef.current === controller) abortControllerRef.current = null;
       // A newer stream (or a navigation) owns the guard and UI now.
       if (requestId !== streamRequestIdRef.current) return;
+      runEndedRef.current = true;
       // Released before the refetch is awaited on purpose: a reload that hangs must not leave the
       // composer unable to send. A send that overtakes this finally block bumps the request id, and
       // the guard after the await below then keeps this run's cleanup off the newer one's state.
@@ -290,8 +298,10 @@ export function useAgentRun(
       // refetch swaps the live bubble for its persisted twin, which is what displays it.
       setLastRunTokensPerSecond(speedTrackerRef.current.tokensPerSecond());
       // The refetched transcript now renders the persisted user row; drop the optimistic twin in
-      // the same commit so it never paints twice.
-      setPendingUserMessage(null);
+      // the same commit so it never paints twice. When the stream failed WITHOUT a `run_started`
+      // frame the run was never admitted: the transcript cannot have gained the user row, so the
+      // optimistic question stays instead of vanishing from the screen.
+      if (streamFailure === null || admittedRef.current) setPendingUserMessage(null);
       blocksRef.current = [];
       scheduleTick();
     },
@@ -317,6 +327,7 @@ export function useAgentRun(
         return;
       }
       chatInFlightRef.current = true;
+      runEndedRef.current = false;
       // Only `send` carries a prompt; a re-attach finds the user row already in the timeline.
       if (userMessage !== undefined) setPendingUserMessage(userMessage);
 
@@ -327,6 +338,7 @@ export function useAgentRun(
 
       cancelFrame();
       blocksRef.current = [];
+      admittedRef.current = false;
       speedTrackerRef.current = createStreamSpeedTracker();
       // A fresh run starts: the speed of the previous one no longer belongs to the bubble on
       // screen once this run's answer lands.
@@ -406,7 +418,12 @@ export function useAgentRun(
       // Navigation or a newer stream invalidated this Stop request. Its failure belongs to the old
       // run and must not paint an error onto the conversation that owns the hook now.
       if (requestId !== streamRequestIdRef.current || generation !== generationRef.current) return;
+      // Reset before the ownership guard below: the run that owns this Stop may have ended while the
+      // stream is still open, and nothing else clears `stopping` until the stream settles.
       setStopRequested(false);
+      // The run already reached a terminal state, so a Stop rejection is expected; surfacing it would
+      // paint a failure for a run that is over onto the live conversation.
+      if (runEndedRef.current) return;
       setError(describeThrownMessage(stopError));
       optionsRef.current.onError?.(stopError);
     }

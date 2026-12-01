@@ -19,6 +19,8 @@ package org.apache.rocketmq.studio.provider.apache;
 import org.apache.rocketmq.studio.instance.InstanceResolver;
 
 import org.apache.rocketmq.acl.common.AclClientRPCHook;
+import org.apache.rocketmq.client.exception.MQClientException;
+import org.apache.rocketmq.remoting.protocol.ResponseCode;
 import org.apache.rocketmq.remoting.protocol.body.ClusterInfo;
 import org.apache.rocketmq.remoting.protocol.body.Connection;
 import org.apache.rocketmq.remoting.protocol.body.ConsumerConnection;
@@ -360,6 +362,30 @@ class RocketMQClusterProviderTest {
     }
 
     @Test
+    void discoverProxiesShouldReportAHeartbeatSyncerReadFailureTest() throws Exception {
+        DefaultMQAdminExt adminExt = mock(DefaultMQAdminExt.class);
+        RocketMQClusterProvider provider = newProvider(adminExt);
+        when(adminExt.examineConsumerConnectionInfo("CID_DefaultHeartBeatSyncerTopic"))
+                .thenThrow(new MQClientException(ResponseCode.SYSTEM_ERROR, "broker is unreachable"));
+
+        assertThatThrownBy(() -> provider.discoverProxies("prod"))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("Failed to discover proxies")
+                .hasMessageContaining("broker is unreachable");
+    }
+
+    @Test
+    void discoverProxiesShouldReportAnAbsentHeartbeatSyncerGroupAsEmptyTest() throws Exception {
+        DefaultMQAdminExt adminExt = mock(DefaultMQAdminExt.class);
+        RocketMQClusterProvider provider = newProvider(adminExt);
+        // The group does not exist on a cluster without a Proxy: that is an empty result, not a failure.
+        when(adminExt.examineConsumerConnectionInfo("CID_DefaultHeartBeatSyncerTopic"))
+                .thenThrow(new MQClientException(ResponseCode.CONSUMER_NOT_ONLINE, "group not online"));
+
+        assertThat(provider.discoverProxies("prod")).isEmpty();
+    }
+
+    @Test
     void discoverClustersShouldIgnoreNullHeartbeatConnectionsTest() throws Exception {
         DefaultMQAdminExt adminExt = mock(DefaultMQAdminExt.class);
         RocketMQClusterProvider provider = newProvider(adminExt);
@@ -580,6 +606,75 @@ class RocketMQClusterProviderTest {
         assertThatThrownBy(() -> provider.discoverBrokers("selected", null))
                 .isInstanceOfSatisfying(BusinessException.class, error -> assertThat(error.getCode()).isEqualTo(503));
         verify(admin, never()).fetchBrokerRuntimeStats(anyString());
+    }
+
+    @Test
+    void scopedProxyDiscoveryAggregatesOnlySelectedClusterBrokersTest() throws Exception {
+        DefaultMQAdminExt admin = mock(DefaultMQAdminExt.class);
+        RocketMQClusterProvider provider = scopedProvider(admin, "DefaultCluster");
+        ClusterInfo topology = sharedTopology();
+        topology.getClusterAddrTable().put("DefaultCluster", Set.of("broker-a", "broker-c"));
+        topology.getBrokerAddrTable().put("broker-c", new BrokerData("DefaultCluster", "broker-c",
+                new HashMap<>(Map.of(0L, "10.0.0.13:10911"))));
+        when(admin.examineBrokerClusterInfo()).thenReturn(topology);
+        when(admin.examineConsumerConnectionInfo("CID_DefaultHeartBeatSyncerTopic", "10.0.0.11:10911"))
+                .thenReturn(proxyHeartbeats("10.0.3.5:40001", "10.0.3.6:40002"));
+        when(admin.examineConsumerConnectionInfo("CID_DefaultHeartBeatSyncerTopic", "10.0.0.13:10911"))
+                .thenReturn(proxyHeartbeats("10.0.3.5:40003", "10.0.3.7:40004"));
+
+        assertThat(provider.discoverProxies("selected"))
+                .extracting(proxy -> proxy.getAddr())
+                .containsExactly("10.0.3.5:8080", "10.0.3.6:8080", "10.0.3.7:8080");
+        verify(admin).examineConsumerConnectionInfo("CID_DefaultHeartBeatSyncerTopic", "10.0.0.11:10911");
+        verify(admin).examineConsumerConnectionInfo("CID_DefaultHeartBeatSyncerTopic", "10.0.0.13:10911");
+        verify(admin, never()).examineConsumerConnectionInfo("CID_DefaultHeartBeatSyncerTopic", "10.0.0.12:10911");
+        verify(admin, never()).examineConsumerConnectionInfo(anyString());
+    }
+
+    @Test
+    void scopedProxyDiscoveryDoesNotFallBackWhenClusterIsAbsentTest() throws Exception {
+        DefaultMQAdminExt admin = mock(DefaultMQAdminExt.class);
+        RocketMQClusterProvider provider = scopedProvider(admin, "MissingCluster");
+        when(admin.examineBrokerClusterInfo()).thenReturn(sharedTopology());
+
+        assertThat(provider.discoverProxies("selected")).isEmpty();
+
+        verify(admin, never()).examineConsumerConnectionInfo(anyString());
+        verify(admin, never()).examineConsumerConnectionInfo(anyString(), anyString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"topology", "brokers", "clusters", "membership"})
+    void scopedProxyDiscoveryTreatsUnavailableMembershipAsEmptyTest(String unavailable) throws Exception {
+        DefaultMQAdminExt admin = mock(DefaultMQAdminExt.class);
+        RocketMQClusterProvider provider = scopedProvider(admin, "DefaultCluster");
+        ClusterInfo topology = sharedTopology();
+        switch (unavailable) {
+            case "topology" -> topology = null;
+            case "brokers" -> topology.setBrokerAddrTable(null);
+            case "clusters" -> topology.setClusterAddrTable(null);
+            case "membership" -> topology.getClusterAddrTable().put("DefaultCluster", null);
+            default -> throw new IllegalArgumentException(unavailable);
+        }
+        when(admin.examineBrokerClusterInfo()).thenReturn(topology);
+
+        // discoverClustersAt answers a topology it cannot read with an empty list, not an error;
+        // the scoped lookup keeps that caliber so one missing membership cannot fail the page.
+        assertThat(provider.discoverProxies("selected")).isEmpty();
+        verify(admin, never()).examineConsumerConnectionInfo(anyString());
+        verify(admin, never()).examineConsumerConnectionInfo(anyString(), anyString());
+    }
+
+    private ConsumerConnection proxyHeartbeats(String... clientAddresses) {
+        LinkedHashSet<Connection> connections = new LinkedHashSet<>();
+        for (String clientAddress : clientAddresses) {
+            Connection connection = new Connection();
+            connection.setClientAddr(clientAddress);
+            connections.add(connection);
+        }
+        ConsumerConnection result = new ConsumerConnection();
+        result.setConnectionSet(connections);
+        return result;
     }
 
     private RocketMQClusterProvider scopedProvider(DefaultMQAdminExt admin, String cluster) {

@@ -22,6 +22,8 @@ import org.springframework.util.StringUtils;
 import org.apache.rocketmq.studio.provider.credential.CloudCredentialRepository;
 import org.apache.rocketmq.studio.provider.credential.CloudCredentialVO;
 import org.apache.rocketmq.studio.cluster.broker.MqAdminExtFactory;
+import org.apache.rocketmq.studio.cluster.nameserver.NameserverRegistryService;
+import org.apache.rocketmq.studio.cluster.nameserver.NamesrvAddrParser;
 import org.apache.rocketmq.studio.cluster.broker.MqClientPool;
 import org.apache.rocketmq.studio.audit.OperationAuditService;
 import org.apache.rocketmq.studio.common.domain.enums.InstanceType;
@@ -77,6 +79,7 @@ public class InstanceService {
     private final CacheManager cacheManager;
     private final RegionNames regionNames;
     private final ResourceOwnershipGuard ownershipGuard;
+    private final NameserverRegistryService nameserverRegistry;
 
     // @Lazy self-injection: Spring AOP proxies intercept @Transactional calls only when they
     // originate from outside the bean. Calling deleteInstance() directly from within this class
@@ -163,6 +166,13 @@ public class InstanceService {
             }
 
             clearCounts(instance);
+            // A cancelled batch is routine (the caller stopped waiting or the deadline passed),
+            // so the interrupt the worker raises at the checkpoint must not be counted or logged as
+            // a provider failure: the instance keeps the same unavailable counts as a timeout.
+            if (outcome.failure() instanceof InterruptedException) {
+                log.debug("Resource count lookup cancelled for instance {}", instance.getId());
+                continue;
+            }
             switch (outcome.status()) {
                 case REJECTED -> rejected++;
                 case TIMED_OUT -> timedOut++;
@@ -195,10 +205,20 @@ public class InstanceService {
      * unique name first, so a name that happens to equal another instance's numeric id would
      * otherwise shadow it and attribute the counts to the wrong instance.
      */
-    private InstanceResourceCountRunner.ResourceCounts loadCounts(InstanceVO instance) {
+    private InstanceResourceCountRunner.ResourceCounts loadCounts(InstanceVO instance)
+            throws InterruptedException {
         InstanceVendor vendor = instance.getVendor() == null ? InstanceVendor.APACHE : instance.getVendor();
         InstanceProvider provider = providerRegistry.forVendor(vendor);
         int topicCount = provider.countTopics(instance.getName());
+        // The batch deadline or a caller cancellation interrupts this worker, but a provider that
+        // ignores the interrupt can still return a count afterwards. Check the flag between the two
+        // lookups so a batch nobody waits for does not start the second remote call.
+        // Thread.interrupted() consumes the flag the way any InterruptedException producer does, so
+        // the pooled worker does not hand a stale interrupt to its next count task.
+        if (Thread.interrupted()) {
+            throw new InterruptedException(
+                    "resource count batch cancelled after counting topics of " + instance.getName());
+        }
         int consumerGroupCount = provider.countGroups(instance.getName());
         return new InstanceResourceCountRunner.ResourceCounts(topicCount, consumerGroupCount);
     }
@@ -245,6 +265,12 @@ public class InstanceService {
         try {
             saved = ownershipGuard.withInstanceRegistration(instance.getName(), () -> instanceRepository.save(instance));
         } catch (DataIntegrityViolationException exception) {
+            // Two concurrent creates can both pass requireUniqueInstanceName; the loser hits the
+            // uk_instance_name unique key and must surface as the same duplicate-name error as
+            // the sequential case instead of a raw 500.
+            if (isUniqueInstanceNameViolation(exception)) {
+                throw new DuplicateInstanceNameException(instance.getName());
+            }
             if (vendor != InstanceVendor.APACHE && isCloudCredentialReferenceViolation(exception)) {
                 throw new BusinessException(409, "Cloud credential no longer exists: " + instance.getCredentialId());
             }
@@ -372,7 +398,11 @@ public class InstanceService {
                                                   CloudImportAccumulator result) {
         log.info("Cloud import finished: vendor={}, credentialId={}, discovered={}, imported={}, skipped={}, failed={}",
                 vendor, credentialId, result.discovered, result.imported, result.skipped, result.failedCount);
-        recordAudit("IMPORT_CLOUD_INSTANCES", "INSTANCE", String.valueOf(credentialId), null,
+        // The resource of an import is the credential it read, not an instance: the timeline drawer
+        // looks rows up by (resourceType, resourceName), so "INSTANCE" + a credential id attributed
+        // the operation to whichever instance happens to carry that id, while the credential's own
+        // history - where an auditor looks for what was done with it - showed nothing.
+        recordAudit("IMPORT_CLOUD_INSTANCES", "CLOUD_CREDENTIAL", String.valueOf(credentialId), null,
                 "vendor=" + vendor + ", imported=" + result.imported + ", skipped=" + result.skipped
                         + ", failed=" + result.failedCount,
                 cloudImportAuditResult(result.imported, result.failedCount));
@@ -510,6 +540,10 @@ public class InstanceService {
         if (instance.getType() == InstanceType.CLOUD) {
             throw new BusinessException(400, "CLOUD type is reserved for vendor-managed instances");
         }
+        if (instance.getNameserverId() == null || instance.getNameserverId() <= 0) {
+            throw new BusinessException(400, "nameserverId is required");
+        }
+        nameserverRegistry.requireExisting(instance.getNameserverId());
     }
 
     /**
@@ -599,6 +633,13 @@ public class InstanceService {
     }
 
     /** Free-text fields of rmq_instance, capped at the width of their column. */
+    /**
+     * Upper bound of one batch delete. Every other batch input in the repository is bounded the
+     * same way (import topics / consumer groups, selected DLQ resends) because each entry costs a
+     * lookup and a transaction of its own.
+     */
+    static final int MAX_BATCH_DELETE_INSTANCES = 100;
+
     static final int MAX_INSTANCE_ENDPOINT_LENGTH = 512;
     static final int MAX_INSTANCE_REMARK_LENGTH = 255;
     static final int MAX_INSTANCE_CREDENTIAL_REF_LENGTH = 128;
@@ -654,8 +695,23 @@ public class InstanceService {
                 }
                 updated.setType(instance.getType());
             }
+            if (instance.getNameserverId() != null
+                    && !instance.getNameserverId().equals(existing.getNameserverId())) {
+                throw new BusinessException(400, "The bound NameServer cluster cannot be changed after creation");
+            }
             if (instance.getEndpoint() != null) {
-                updated.setEndpoint(requireValidEndpoint(instance.getEndpoint()));
+                String normalized = requireValidEndpoint(instance.getEndpoint());
+                // A DIRECT endpoint is the NameServer address itself, so it must keep matching the binding;
+                // proxy endpoints address the proxy tier and stay free to move inside the same domain.
+                if (existing.getType() == InstanceType.DIRECT && existing.getNameserverId() != null
+                        && !NamesrvAddrParser.normalize(nameserverRegistry.addressOf(existing.getNameserverId()))
+                                .equals(NamesrvAddrParser.normalize(normalized))) {
+                    throw new BusinessException(400,
+                            "The endpoint must stay inside the bound NameServer cluster: " + existing.getName());
+                }
+                // A DIRECT endpoint is stored in the same normalized form as the registry address it binds to.
+                updated.setEndpoint(existing.getType() == InstanceType.DIRECT && existing.getNameserverId() != null
+                        ? NamesrvAddrParser.normalize(normalized) : normalized);
             }
         }
         if (instance.getRemark() != null) {
@@ -759,6 +815,10 @@ public class InstanceService {
         if (normalizedIds.isEmpty()) {
             throw new BusinessException(400, "Instance IDs are required");
         }
+        if (normalizedIds.size() > MAX_BATCH_DELETE_INSTANCES) {
+            throw new BusinessException(400,
+                    "At most " + MAX_BATCH_DELETE_INSTANCES + " instances are allowed per batch");
+        }
         int deleted = 0;
         List<String> failed = new ArrayList<>();
         for (String instanceId : normalizedIds) {
@@ -814,6 +874,18 @@ public class InstanceService {
     private String instanceAuditDetail(InstanceVO instance) {
         InstanceVendor vendor = instance.getVendor() == null ? InstanceVendor.APACHE : instance.getVendor();
         return "name=" + instance.getName() + ", vendor=" + vendor + ", type=" + instance.getType();
+    }
+
+    private boolean isUniqueInstanceNameViolation(Throwable exception) {
+        Throwable current = exception;
+        while (current != null) {
+            String message = current.getMessage();
+            if (message != null && message.toLowerCase(Locale.ROOT).contains("uk_instance_name")) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     private boolean isCloudCredentialReferenceViolation(Throwable exception) {

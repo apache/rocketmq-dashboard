@@ -16,7 +16,10 @@
 
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import stat
 import tempfile
 import unittest
 import zipfile
@@ -58,11 +61,65 @@ class LegalTest(unittest.TestCase):
             self.assertEqual(zipfile.ZIP_STORED, archive.getinfo("BOOT-INF/lib/fixture-1.0.jar").compress_type)
             self.assertNotIn("META-INF/legal/licenses/fixture-1.0.jar/fixture/Notice.class.txt", archive.namelist())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits are required")
+    def packagingPreservesJarPermissionsTest(self):
+        source = self.jar()
+        # Use the local temporary filesystem: a Windows bind mount cannot model POSIX modes.
+        with tempfile.TemporaryDirectory() as directory:
+            jar = Path(directory) / "app.jar"
+            for mode in (0o644, 0o640, 0o755):
+                with self.subTest(mode=oct(mode)):
+                    shutil.copyfile(source, jar)
+                    jar.chmod(mode)
+                    legal.package_jar(jar, Path(directory) / "legal")
+                    self.assertEqual(stat.S_IMODE(jar.stat().st_mode), mode)
+                    legal.check_jar(jar)
+                    legal.package_jar(jar, Path(directory) / "legal")
+                    self.assertEqual(stat.S_IMODE(jar.stat().st_mode), mode)
+
     def missingLicenseFailsWithoutReplacingJarTest(self):
         jar = self.jar(license_present=False)
         original = jar.read_bytes()
         with self.assertRaisesRegex(ValueError, "missing complete upstream"):
             legal.package_jar(jar, self.directory / "legal")
+        self.assertEqual(original, jar.read_bytes())
+        self.assertTrue((self.directory / "legal/manifest.json").is_file())
+
+    def collectedFixture(self, text):
+        """A standalone gate base whose determinations table maps fixture-collected-1.0.jar
+        (artifact id fixture-collected) to a collected license text, standing in for a jar
+        that carries no embedded license of its own."""
+        base = self.directory / "gate-base"
+        (base / "scripts").mkdir(parents=True)
+        (base / "legal/licenses").mkdir(parents=True)
+        (base / "LICENSE").write_bytes(legal.read(legal.SERVER / "LICENSE"))
+        (base / "NOTICE").write_bytes(legal.read(legal.SERVER / "NOTICE"))
+        (base / "legal/licenses/fixture-collected.txt").write_bytes(text)
+        (base / "scripts/legal-determinations.json").write_text(json.dumps(
+            {"collected": {"fixture-collected": {"license": "Apache-2.0", "text": "fixture-collected.txt",
+                                                 "basis": "test fixture"}}}))
+        return base
+
+    def collectedDeterminationSuppliesMissingEmbeddedLicenseTest(self):
+        collected = legal.read(legal.SERVER / "LICENSE")
+        base = self.collectedFixture(collected)
+        jar = self.jar("fixture-collected-1.0.jar", license_present=False)
+        legal.package_jar(jar, self.directory / "legal", base=base)
+        legal.check_jar(jar, base=base)
+        with zipfile.ZipFile(jar) as archive:
+            self.assertEqual(collected, archive.read("META-INF/legal/licenses/fixture-collected-1.0.jar/LICENSE.txt"))
+        manifest = json.loads((self.directory / "legal/manifest.json").read_text())
+        component = [c for c in manifest["components"] if c["name"] == "fixture-collected-1.0.jar"][0]
+        self.assertEqual("Apache-2.0", component["license"])
+        self.assertEqual("server/legal/licenses/fixture-collected.txt", component["textSource"])
+        self.assertEqual("test fixture", component["basis"])
+
+    def shortCollectedTextStillFailsTest(self):
+        base = self.collectedFixture(b"fixture: too short to be a license text.\n" * 3)
+        jar = self.jar("fixture-collected-1.0.jar", license_present=False)
+        original = jar.read_bytes()
+        with self.assertRaisesRegex(ValueError, "300-character bar"):
+            legal.package_jar(jar, self.directory / "legal", base=base)
         self.assertEqual(original, jar.read_bytes())
         self.assertTrue((self.directory / "legal/manifest.json").is_file())
 
@@ -104,6 +161,21 @@ class LegalTest(unittest.TestCase):
         self.assertEqual(2, docker.count("legal.py check-jar /app/app.jar"))
         self.assertIn("npm install -g @anthropic-ai/claude-code @qoder-ai/qodercli", docker)
         self.assertIn("COPY --from=rmqctl-build /out/legal", docker)
+
+    def dockerBuildStageIncludesLegalInputsTest(self):
+        docker = (legal.SERVER / "Dockerfile").read_text()
+        build = docker.split(" AS build\n", 1)[1].split("\nFROM ", 1)[0]
+        before_package = build.split("RUN mvn package", 1)[0]
+        # The build stage does not inherit runtime-base's /opt/studio-legal files.
+        # Maven's package-phase gate resolves these inputs relative to /app/scripts/legal.py.
+        for instruction in [
+            "COPY server/scripts/legal.py ./scripts/legal.py",
+            "COPY server/scripts/legal-determinations.json ./scripts/legal-determinations.json",
+            "COPY server/legal/licenses ./legal/licenses",
+            "COPY server/LICENSE server/NOTICE ./",
+        ]:
+            with self.subTest(instruction=instruction):
+                self.assertIn(instruction, before_package.splitlines())
 
 
 def load_tests(_loader, _tests, _pattern):

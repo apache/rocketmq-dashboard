@@ -66,8 +66,9 @@ RocketMQ 集群。要管理真实资源，请注册一个指向你自己 RocketM
 docker compose -f deploy/rocketmq/docker-compose.yml up -d
 ```
 
-用 `docker compose -f deploy/rocketmq/docker-compose.yml ps` 确认集群就绪。Studio 通过共享网络
-以 `nameserver:9876`（后端默认值）访问它。
+用 `docker compose -f deploy/rocketmq/docker-compose.yml ps` 确认集群就绪。Studio 通过共享网络以
+NameServer 容器的唯一名 `rmq-nameserver:9876` 访问它（由 `deploy/docker-compose.yml` 设置；网络
+共享时服务名 `nameserver` 可能解析到其他 stack 的容器）。
 
 **RocketMQ 服务端端口：** NameServer 9876、Broker 10911、Proxy Remoting 8080、Proxy gRPC 8081
 
@@ -113,6 +114,7 @@ Studio 只负责**托管**一个通用 Agent CLI（Claude Code 或 Qoder，另�
 绑定实例、带风险闸门的工具面，同时服务于托管 Agent、手敲 `rmqctl topic list` 的开发者，以及任何
 指向 `rmqctl mcp config` 输出的外部 Agent。设计与取舍见
 [docs/ai-agent-architecture.md](docs/ai-agent-architecture.md)。
+源码构建、访问上下文、只读命令及外部 MCP 客户端配置见 [rmqctl 使用指南](rmqctl/README_zh.md)。
 
 - **会话在服务端持久化**，可从历史抽屉回看。刷新或断线重连回放出的时间线与直播时渲染的完全一致，
   因为两条路径归约到同一套 block 模型。
@@ -137,7 +139,7 @@ Studio 只负责**托管**一个通用 Agent CLI（Claude Code 或 Qoder，另�
 
 ## 开发规范
 
-- **分支说明** — `rocketmq-studio` 是开发主干，请基于它切分支、提 PR；`master_archive` 是原 dashboard 的历史归档，不用于开发；完整流程见 [CONTRIBUTING.md](CONTRIBUTING.md)
+- **分支说明** — `master` 是开发主干，请基于它切分支、提 PR；`master_archive` 是原 dashboard 的历史归档，不用于开发；完整流程见 [CONTRIBUTING.md](CONTRIBUTING.md)
 - **代码风格** — 前端通过 ESLint + Prettier 统一格式，Husky pre-commit hook 自动检查
 - **Commit 格式** — 遵循 Conventional Commits（`feat:` / `fix:` / `refactor:` / `chore:` / `docs:` / `perf:`）
 - **架构测试** — 后端 `mvn test` 自动运行 ArchUnit 六边形架构约束检查

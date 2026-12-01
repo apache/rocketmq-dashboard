@@ -22,8 +22,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.studio.auth.AuthenticatedUserContext;
 import org.apache.rocketmq.studio.audit.OperationAuditService;
 import org.apache.rocketmq.studio.cluster.metrics.MetricsBackendType;
+import org.apache.rocketmq.studio.cluster.metrics.PrometheusQueryUri;
 import org.apache.rocketmq.studio.common.exception.BusinessException;
 import org.apache.rocketmq.studio.common.domain.PageResult;
+import org.apache.rocketmq.studio.common.util.BoundedResponseBodyInterceptor;
 import org.apache.rocketmq.studio.common.util.UrlHostGuard;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -46,6 +48,7 @@ import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
@@ -68,6 +71,7 @@ public class SettingsService {
             }, // AWS IMDS IPv6: fd00:ec2::254
             new byte[] {100, 100, 100, (byte) 200}); // Alibaba Cloud ECS metadata
     private static final String PROMETHEUS_TEST_QUERY = "up";
+    private static final int MAX_DATA_SOURCE_RESPONSE_BYTES = 5 * 1024 * 1024;
     private static final String AUTH_NONE = "none";
     private static final String AUTH_BASIC = "basic auth";
     private static final String AUTH_BEARER = "bearer token";
@@ -88,7 +92,9 @@ public class SettingsService {
     SettingsService(SettingsRepository settingsRepository, RestClient restClient,
                     ObjectMapper objectMapper, OperationAuditService operationAuditService) {
         this.settingsRepository = settingsRepository;
-        this.restClient = restClient;
+        this.restClient = restClient.mutate()
+                .requestInterceptor(new BoundedResponseBodyInterceptor(MAX_DATA_SOURCE_RESPONSE_BYTES))
+                .build();
         this.objectMapper = objectMapper;
         this.operationAuditService = operationAuditService;
     }
@@ -190,6 +196,10 @@ public class SettingsService {
             if (settings.getTemperature() == null) {
                 settings.setTemperature(currentSettings.getTemperature());
             }
+            // Older clients do not send the idle timeout; their saves must not reset it.
+            if (settings.getSessionIdleTimeout() == null) {
+                settings.setSessionIdleTimeout(currentSettings.getSessionIdleTimeout());
+            }
         }
         settings.setClearApiKey(false);
         settings.setClearDingtalkSigningSecret(false);
@@ -243,14 +253,15 @@ public class SettingsService {
     // The full-list endpoint is hit by every metrics tab on first paint and
     // every time the datasource dropdown re-fetches. Caching it with the
     // write paths evicted below keeps the user-visible list correct while
-    // removing a per-tab DB round trip.
-    @Cacheable(DATA_SOURCE_CACHE)
+    // removing a per-tab DB round trip. Synchronized loading also makes the ConcurrentMap
+    // cache wait for an in-flight miss before clearing it, preventing late stale publication.
+    @Cacheable(value = DATA_SOURCE_CACHE, sync = true)
     public List<DataSourceVO> listDataSources() {
         log.debug("Listing all data sources");
         return settingsRepository.findAllDataSources();
     }
 
-    @Cacheable(DATA_SOURCE_CACHE)
+    @Cacheable(value = DATA_SOURCE_CACHE, sync = true)
     public PageResult<DataSourceVO> listDataSources(String search, String type, int page, int pageSize) {
         if (page < 1) {
             throw new BusinessException(400, "page must be greater than zero");
@@ -341,6 +352,8 @@ public class SettingsService {
             return prometheusSuccess(parseJson(body));
         } catch (IllegalArgumentException | URISyntaxException exception) {
             return failed(exception.getMessage());
+        } catch (BoundedResponseBodyInterceptor.ResponseTooLargeException exception) {
+            return failed("Prometheus response body exceeds " + MAX_DATA_SOURCE_RESPONSE_BYTES + " bytes");
         } catch (RestClientResponseException exception) {
             return failed(prometheusErrorMessage(exception));
         } catch (ResourceAccessException exception) {
@@ -393,17 +406,28 @@ public class SettingsService {
             if (!StringUtils.hasText(request.getUsername()) || !StringUtils.hasText(request.getPassword())) {
                 throw new IllegalArgumentException("Basic authentication requires username and password");
             }
-            headers.setBasicAuth(request.getUsername().trim(), request.getPassword());
+            headers.setBasicAuth(request.getUsername().trim(), request.getPassword(), StandardCharsets.UTF_8);
             return;
         }
         if (AUTH_BEARER.equals(auth)) {
             if (!StringUtils.hasText(request.getBearerToken())) {
                 throw new IllegalArgumentException("Bearer authentication requires token");
             }
+            if (isArmsDataSource(request.getType())) {
+                // ARMS V1 token auth matches the Authorization header exactly; a "Bearer "
+                // prefix breaks it (Aliyun ARMS HTTP API docs: Authorization: {Token}).
+                headers.set("Authorization", request.getBearerToken().trim());
+                return;
+            }
             headers.setBearerAuth(request.getBearerToken().trim());
             return;
         }
         throw new IllegalArgumentException("Unsupported data source authentication: " + request.getAuth());
+    }
+
+    private boolean isArmsDataSource(String type) {
+        return "arms".equals(type == null ? null
+                : type.replaceAll("\\s+", "").toLowerCase(Locale.ROOT));
     }
 
     private String normalizeAuth(String auth) {
@@ -417,12 +441,7 @@ public class SettingsService {
         if (!StringUtils.hasText(baseUrl)) {
             throw new IllegalArgumentException("Data source URL is required");
         }
-        String normalized = baseUrl.strip();
-        while (normalized.endsWith("/")) {
-            normalized = normalized.substring(0, normalized.length() - 1);
-        }
-
-        URI baseUri = new URI(normalized);
+        URI baseUri = new URI(baseUrl.strip());
         if (!"http".equalsIgnoreCase(baseUri.getScheme()) && !"https".equalsIgnoreCase(baseUri.getScheme())) {
             throw new IllegalArgumentException("Data source URL must start with http:// or https://");
         }
@@ -431,9 +450,9 @@ public class SettingsService {
                     "Data source URL must not point to a local or private address");
         }
         String queryPath = backend.getInstantQueryPath();
-        return UriComponentsBuilder.fromUriString(normalized + queryPath)
+        return UriComponentsBuilder.fromUri(PrometheusQueryUri.appendPath(baseUri, queryPath))
                 .queryParam("query", PROMETHEUS_TEST_QUERY)
-                .build()
+                .build(true)
                 .toUri();
     }
 

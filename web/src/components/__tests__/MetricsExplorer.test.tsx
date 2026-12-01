@@ -32,8 +32,10 @@ import { LangProvider, useLang } from '../../i18n/LangContext';
 import { downloadCsv } from '../../utils/download';
 import {
   METRICS_QUERY_HISTORY_STORAGE_KEY,
+  metricsQueryHistoryStorageKey,
   type MetricsQueryHistoryEntry,
 } from '../../utils/metricsExplorerDiagnostics';
+import useAuthStore from '../../stores/authStore';
 import MetricsExplorer from '../MetricsExplorer';
 
 vi.mock('../../api/settings', () => ({
@@ -512,6 +514,28 @@ describe('MetricsExplorer', () => {
       }),
     );
     expect(await screen.findAllByText('cluster=prod / node_id=broker-a')).not.toHaveLength(0);
+  });
+
+  it('renders metric instants through the shared formatter instead of the locale string', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<MetricsExplorer />);
+    await screen.findByRole('img', { name: 'Message In TPS time series' });
+
+    await user.type(screen.getByLabelText('自定义查询'), 'sum(rocketmq_topic_number)');
+    await user.click(screen.getByRole('button', { name: '查询' }));
+    await screen.findAllByText('cluster=prod / node_id=broker-a');
+
+    // The panel condenses its metadata into an info popover: query window, query time and the
+    // first/last sample instants. They must read as the stable `YYYY-MM-DD HH:mm:ss` every other
+    // timestamp surface prints, not Date.toLocaleString's locale-dependent string
+    // (`2027/1/15 07:00:00` in zh, `1/15/2027, 7:00:00 AM` in en) - the format is the assertion, so
+    // it holds in any viewer time zone.
+    await user.hover(screen.getByRole('button', { name: '自定义查询 查询窗口' }));
+
+    const instants = await screen.findAllByText(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    expect(instants.length).toBeGreaterThan(0);
+    expect(screen.queryByText(/\d{4}\/\d{1,2}\/\d{1,2}/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\d{1,2}\/\d{1,2}\/\d{4}/)).not.toBeInTheDocument();
   });
 
   it('re-runs the committed custom query when the dashboard instance changes', async () => {
@@ -1283,6 +1307,36 @@ describe('MetricsExplorer', () => {
     expect(csv).not.toContain('"Message In TPS"');
   });
 
+  it.each([false, true])(
+    'exports raw out-of-range epochs without losing samples (mixed=%s)',
+    async (mixed) => {
+      const timestamp = 1e20;
+      vi.mocked(queryMetrics).mockResolvedValue({
+        ...metricData,
+        series: [
+          {
+            ...metricData.series[0],
+            values: [
+              ...(mixed ? [{ timestamp: 1_800_000_000, value: '42' }] : []),
+              { timestamp, value: '99' },
+            ],
+            histograms: [{ timestamp, histogram: { sum: '250', count: '10', buckets: [] } }],
+          },
+        ],
+      });
+      const user = userEvent.setup();
+      renderWithProviders(<MetricsExplorer />);
+      await screen.findByRole('img', { name: 'Message In TPS time series' });
+      await user.click(screen.getByRole('button', { name: 'Message In TPS 导出 CSV' }));
+      expect(downloadCsv).toHaveBeenCalledTimes(1);
+      const csv = vi.mocked(downloadCsv).mock.calls[0][1];
+      expect(csv.split('\n')).toHaveLength(mixed ? 4 : 3);
+      expect(csv).toContain('"100000000000000000000","","99"');
+      expect(csv).toContain('"100000000000000000000","","250"');
+      if (mixed) expect(csv).toContain('"2027-01-15T08:00:00.000Z","42"');
+    },
+  );
+
   it('opens series details from the clicked metric panel', async () => {
     const user = userEvent.setup();
     renderWithProviders(<MetricsExplorer />);
@@ -1878,5 +1932,42 @@ describe('custom PromQL keyboard submission', () => {
     await user.click(screen.getByRole('button', { name: '查询' }));
     await waitFor(() => expect(queryMetrics).toHaveBeenCalledTimes(queryCount + 2));
     expect(queryMetrics).toHaveBeenLastCalledWith(expect.objectContaining({ metric: 'sum(up)' }));
+  });
+
+  it('showsOnlyTheSignedInAccountsQueryHistoryTest', async () => {
+    // Two accounts, one entry each, under their own storage keys: a history panel that is not
+    // owner-scoped would list both, and one that hardcodes the legacy global key would list none.
+    // Clear first: an earlier case's legacy-key entry would be migrated into this account's key.
+    localStorage.clear();
+    localStorage.setItem(
+      metricsQueryHistoryStorageKey({ userId: 1, username: 'alice' }),
+      JSON.stringify([createHistoryEntry({ id: 'alice-entry', metricName: 'Alice Lag Metrics' })]),
+    );
+    localStorage.setItem(
+      metricsQueryHistoryStorageKey({ userId: 2, username: 'bob' }),
+      JSON.stringify([
+        createHistoryEntry({
+          id: 'bob-entry',
+          metricName: 'Bob Lag Metrics',
+          queriedAt: 1_800_000_000_001,
+        }),
+      ]),
+    );
+    useAuthStore.getState().login('alice', 1, false);
+    try {
+      const user = userEvent.setup();
+      renderWithProviders(<MetricsExplorer />);
+      await user.click(screen.getByRole('button', { name: '查询历史' }));
+      const drawer = (await screen.findByText('指标查询历史')).closest(
+        '[role="dialog"]',
+      ) as HTMLElement;
+
+      // Counting items would also count the entry the mount-time query appends; the point here
+      // is whose history is visible, so assert on the two accounts' own entries.
+      expect(within(drawer).getByText('Alice Lag Metrics')).toBeInTheDocument();
+      expect(within(drawer).queryByText('Bob Lag Metrics')).not.toBeInTheDocument();
+    } finally {
+      useAuthStore.getState().logout();
+    }
   });
 });

@@ -55,6 +55,8 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.TimeZone;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -125,6 +127,38 @@ class AclServiceTest {
         assertThat(result.getItems().get(0).getPrincipal()).isEqualTo("user1");
         assertThat(result.getTotal()).isEqualTo(12);
         verify(aclRepository).findRulePage("user1", "topic", "cluster", "ALLOW", null, 2, 5);
+    }
+
+    @Test
+    void listRulesShouldForwardTheAclVersionFilterToTheRepositoryTest() {
+        when(aclRepository.findRulePage(null, null, null, null, "1.0", 1, 20))
+                .thenReturn(PageResult.of(List.of(
+                        AclRuleVO.builder().principal("user1").aclVersion("1.0").build()), 1, 1, 20));
+
+        PageResult<AclRuleVO> result = aclService.listRules(null, null, null, null, "1.0",
+                null, 1, 20);
+
+        assertThat(result.getItems()).hasSize(1);
+        verify(aclRepository).findRulePage(null, null, null, null, "1.0", 1, 20);
+    }
+
+    @Test
+    void listRulesShouldFilterTencentRulesByAclVersionTest() {
+        InstanceVO instance = InstanceVO.builder()
+                .name("tencent-instance")
+                .vendor(InstanceVendor.TENCENT)
+                .type(InstanceType.CLOUD)
+                .build();
+        when(instanceResolver.findByIdentifier("tencent-instance")).thenReturn(Optional.of(instance));
+        when(tencentAclService.listRules("tencent-instance", null)).thenReturn(List.of(
+                AclRuleVO.builder().principal("role-legacy").aclVersion("1.0").build(),
+                AclRuleVO.builder().principal("role-acl2").aclVersion("2.0").build()));
+
+        PageResult<AclRuleVO> result = aclService.listRules(null, null, null, null, "2.0",
+                "tencent-instance", 1, 20);
+
+        assertThat(result.getItems()).extracting(AclRuleVO::getPrincipal).containsExactly("role-acl2");
+        assertThat(result.getTotal()).isEqualTo(1);
     }
 
     @Test
@@ -423,6 +457,19 @@ class AclServiceTest {
         assertThat(result.get(0).getSecretKey()).isEqualTo("secr****7654");
         assertThat(users.get(0).getAccessKey()).isEqualTo("access-key-123456");
         assertThat(users.get(0).getSecretKey()).isEqualTo("secret-key-987654");
+        verify(aclRepository).findUsers();
+    }
+
+    @Test
+    void listUsersShouldApplyKeywordToTheUnpagedDirectory() {
+        when(aclRepository.findUsers()).thenReturn(List.of(
+                AclUserVO.builder().username("orders-admin").accessKey("ak-orders").build(),
+                AclUserVO.builder().username("billing-reader").accessKey("ak-billing").build()));
+
+        List<AclUserVO> result = aclService.listUsers(null, " BILLING ");
+
+        assertThat(result).singleElement().satisfies(user ->
+                assertThat(user.getUsername()).isEqualTo("billing-reader"));
         verify(aclRepository).findUsers();
     }
 
@@ -1022,7 +1069,9 @@ class AclServiceTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"999.999.999.999", "10.0.0.0/8", "192.168.100-1.*", "192.168.1.{}"})
+    @ValueSource(strings = {"999.999.999.999", "10.0.0.0/8", "192.168.100-1.*", "192.168.1.{}",
+        "192.168.1.0-0", "192.168.0-0.*", "192.168.1.000-000", "192.168.000-000.*",
+        "2001:db8::0-0", "2001:db8::0-0:*", "2001:db8::0000-0000", "2001:db8::0000-0000:*"})
     void createAndUpdatePlainAccessConfigShouldRejectInvalidWhiteRemoteAddress(String whiteRemoteAddress) {
         PlainAccessConfigVO config = PlainAccessConfigVO.builder()
                 .accessKey("ak-1")
@@ -1039,7 +1088,9 @@ class AclServiceTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"*", "192.168.*.*", "192.168.1-100.*", "192.168.1.{1,2,3}",
-        "192.168.1.10,192.168.1.11", "2001:db8::1"})
+        "192.168.1.10,192.168.1.11", "2001:db8::1",
+        "192.168.0.*", "192.168.0-1.*", "192.168.1-1.*", "192.168.1.0",
+        "2001:db8::0:*", "2001:db8::0-1:*", "2001:db8::1-1:*", "2001:db8::0"})
     void createAndUpdatePlainAccessConfigShouldAcceptValidWhiteRemoteAddress(String whiteRemoteAddress) {
         PlainAccessConfigVO config = PlainAccessConfigVO.builder()
                 .accessKey("ak-1")
@@ -1427,6 +1478,53 @@ class AclServiceTest {
     }
 
     @Test
+    void pushAclToBrokerSkipsRulesWithoutAResourceTypeInsteadOfWideningThemTest() throws Exception {
+        // A rule whose resourceType is absent does not say whether its resource names a topic or a
+        // group. The push used to map every such rule to the ANY resource ("*"), widening a named
+        // grant (e.g. "Allow SUB on topic-a") to the whole cluster on the broker, while rules with
+        // an unrepresentable pattern were already skipped with a reason.
+        AclUserVO stored = AclUserVO.builder()
+                .id(11L)
+                .username("orders")
+                .secretKey("secret-4")
+                .build();
+        when(aclRepository.findUsers()).thenReturn(List.of(stored));
+        when(aclRepository.findUserById(11L)).thenReturn(Optional.of(stored));
+        when(aclRepository.findRulePage("user:orders", null, null, null, null, 1, 200))
+                .thenReturn(PageResult.of(List.of(
+                        AclRuleVO.builder().principal("user:orders").resource("topic-a")
+                                .resourceType("Topic").resourcePattern("LITERAL")
+                                .actions(List.of("PUB")).decision("ALLOW").build(),
+                        AclRuleVO.builder().principal("user:orders").resource("topic-a")
+                                .resourcePattern("LITERAL")
+                                .actions(List.of("SUB")).decision("ALLOW").build(),
+                        AclRuleVO.builder().principal("user:orders").resource("*")
+                                .resourceType("Cluster").resourcePattern("LITERAL")
+                                .actions(List.of("GET")).decision("ALLOW").build()),
+                        3, 1, 200));
+        when(clusterProvider.discoverBrokers("instance-a", null)).thenReturn(List.of());
+
+        DefaultMQAdminExt admin = mock(DefaultMQAdminExt.class);
+        when(admin.examineBrokerClusterInfo()).thenReturn(clusterInfoWithMaster("10.0.0.1:10911"));
+        when(admin.getUser("10.0.0.1:10911", "orders"))
+                .thenThrow(new MQBrokerException(207, "no such user"));
+        when(runtimeAdminClientResolver.execute(eq("instance-a"), any(MqAdminExtFactory.AdminAction.class)))
+                .thenAnswer(call -> call.getArgument(1, MqAdminExtFactory.AdminAction.class).apply(admin));
+
+        PushAclToBrokerResultVO result = aclService.pushAclToBroker("instance-a");
+
+        PushAclToBrokerResultVO.AccountOutcome account = result.getAccounts().get(0);
+        assertThat(account.getPolicyCount()).isEqualTo(2);
+        assertThat(account.getSkipped()).singleElement()
+                .asString().contains("topic-a").contains("no broker ACL equivalent");
+        ArgumentCaptor<AclInfo> aclCaptor = ArgumentCaptor.forClass(AclInfo.class);
+        verify(admin).updateAcl(eq("10.0.0.1:10911"), aclCaptor.capture());
+        assertThat(aclCaptor.getValue().getPolicies().get(0).getEntries())
+                .extracting(AclInfo.PolicyEntryInfo::getResource)
+                .containsExactly("Topic:topic-a", "*");
+    }
+
+    @Test
     void pushAclToBrokerReportsBrokerFailuresWithoutHidingOtherAccountsTest() throws Exception {
         AclUserVO stored = AclUserVO.builder().id(8L).username("reader").secretKey("secret-2").build();
         when(aclRepository.findUsers()).thenReturn(List.of(stored));
@@ -1451,6 +1549,66 @@ class AclServiceTest {
         assertThat(broker.isSuccess()).isFalse();
         assertThat(broker.getError()).contains("acl disabled");
         verify(admin, never()).updateAcl(any(), any(AclInfo.class));
+    }
+
+    @Test
+    void pushAclToBrokerTouchesOnlyTheConfiguredClusterOfASharedNameServerTest() throws Exception {
+        AclUserVO stored = AclUserVO.builder().id(11L).username("orders").secretKey("secret-4").build();
+        when(aclRepository.findUsers()).thenReturn(List.of(stored));
+        when(aclRepository.findUserById(11L)).thenReturn(Optional.of(stored));
+        when(aclRepository.findRulePage("user:orders", null, null, null, null, 1, 200))
+                .thenReturn(PageResult.of(List.of(), 0, 1, 200));
+        when(clusterProvider.discoverBrokers("instance-a", null)).thenReturn(List.of());
+
+        DefaultMQAdminExt admin = mock(DefaultMQAdminExt.class);
+        when(admin.examineBrokerClusterInfo()).thenReturn(sharedNameServerTopology());
+        when(runtimeAdminClientResolver.configuredClusterName("instance-a")).thenReturn("cluster-a");
+        when(runtimeAdminClientResolver.execute(eq("instance-a"), any(MqAdminExtFactory.AdminAction.class)))
+                .thenAnswer(call -> call.getArgument(1, MqAdminExtFactory.AdminAction.class).apply(admin));
+
+        PushAclToBrokerResultVO result = aclService.pushAclToBroker("instance-a");
+
+        // The instance is bound to cluster-a; the other cluster behind the same NameServer must not
+        // receive this instance's accounts, policies or pre-flight config reads.
+        assertThat(result.getBrokers()).containsExactly("10.0.0.1:10911");
+        assertThat(result.getAccounts().get(0).getBrokers())
+                .allSatisfy(broker -> assertThat(broker.getBroker()).isEqualTo("10.0.0.1:10911"));
+        verify(admin).createUser(eq("10.0.0.1:10911"), any());
+        verify(admin, never()).createUser(eq("10.0.0.2:10911"), any());
+        verify(admin, never()).updateUser(eq("10.0.0.2:10911"), any());
+        verify(admin, never()).updateAcl(eq("10.0.0.2:10911"), any(AclInfo.class));
+        verify(admin, never()).getBrokerConfig("10.0.0.2:10911");
+    }
+
+    @Test
+    void pushAclToBrokerKeepsEveryMasterWhenTheInstanceNamesNoClusterTest() throws Exception {
+        AclUserVO stored = AclUserVO.builder().id(12L).username("reader").secretKey("secret-5").build();
+        when(aclRepository.findUsers()).thenReturn(List.of(stored));
+        when(aclRepository.findUserById(12L)).thenReturn(Optional.of(stored));
+        when(aclRepository.findRulePage("user:reader", null, null, null, null, 1, 200))
+                .thenReturn(PageResult.of(List.of(), 0, 1, 200));
+        when(clusterProvider.discoverBrokers("instance-a", null)).thenReturn(List.of());
+
+        DefaultMQAdminExt admin = mock(DefaultMQAdminExt.class);
+        when(admin.examineBrokerClusterInfo()).thenReturn(sharedNameServerTopology());
+        when(runtimeAdminClientResolver.configuredClusterName("instance-a")).thenReturn(null);
+        when(runtimeAdminClientResolver.execute(eq("instance-a"), any(MqAdminExtFactory.AdminAction.class)))
+                .thenAnswer(call -> call.getArgument(1, MqAdminExtFactory.AdminAction.class).apply(admin));
+
+        PushAclToBrokerResultVO result = aclService.pushAclToBroker("instance-a");
+
+        assertThat(result.getBrokers()).containsExactlyInAnyOrder("10.0.0.1:10911", "10.0.0.2:10911");
+    }
+
+    private ClusterInfo sharedNameServerTopology() {
+        BrokerData first = new BrokerData("cluster-a", "broker-a", new HashMap<>(Map.of(0L, "10.0.0.1:10911")));
+        BrokerData second = new BrokerData("cluster-b", "broker-b", new HashMap<>(Map.of(0L, "10.0.0.2:10911")));
+        ClusterInfo clusterInfo = new ClusterInfo();
+        clusterInfo.setBrokerAddrTable(new HashMap<>(Map.of("broker-a", first, "broker-b", second)));
+        clusterInfo.setClusterAddrTable(new HashMap<>(Map.of(
+                "cluster-a", new TreeSet<>(Set.of("broker-a")),
+                "cluster-b", new TreeSet<>(Set.of("broker-b")))));
+        return clusterInfo;
     }
 
     private ClusterInfo clusterInfoWithMaster(String address) {
@@ -1485,5 +1643,73 @@ class AclServiceTest {
                 });
         verify(admin, never()).createUser(any(), any());
         verify(admin, never()).updateAcl(any(), any(AclInfo.class));
+    }
+
+    @Test
+    void createUserShouldRejectAUsernameThatCannotFitItsColumnTest() {
+        String tooLong = "u".repeat(129);
+
+        assertThatThrownBy(() -> aclService.createUser(
+                AclUserVO.builder().username(tooLong).build(), null))
+                .isInstanceOfSatisfying(BusinessException.class, exception -> {
+                    assertThat(exception.getCode()).isEqualTo(400);
+                    assertThat(exception.getMessage())
+                            .isEqualTo("username must not exceed 128 characters");
+                });
+
+        // The column counts characters, not UTF-16 units, so 128 code points still fit even when
+        // they are surrogate pairs; the guard is counted in code points for that reason.
+        String astral = "\uD83D\uDE00".repeat(128);
+        when(aclRepository.saveUser(any(AclUserVO.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        assertThat(aclService.createUser(AclUserVO.builder().username(astral).build(), null)
+                .getUsername()).isEqualTo(astral);
+    }
+
+    @Test
+    void updateUserShouldRejectAUsernameThatCannotFitItsColumnTest() {
+        UpdateAclUserDTO request = new UpdateAclUserDTO();
+        request.setId("1");
+        request.setUsername("u".repeat(129));
+
+        assertThatThrownBy(() -> aclService.updateUser(request, null))
+                .isInstanceOfSatisfying(BusinessException.class, exception -> {
+                    assertThat(exception.getCode()).isEqualTo(400);
+                    assertThat(exception.getMessage())
+                            .isEqualTo("username must not exceed 128 characters");
+                });
+        verify(aclRepository, never()).replaceUser(any(AclUserVO.class));
+    }
+
+    @Test
+    void createRuleShouldRejectAPrincipalThatCannotFitItsColumnTest() {
+        AclRuleVO input = AclRuleVO.builder()
+                .principal("p".repeat(129))
+                .resource("topic-1")
+                .build();
+
+        assertThatThrownBy(() -> aclService.createRule(input, null))
+                .isInstanceOfSatisfying(BusinessException.class, exception -> {
+                    assertThat(exception.getCode()).isEqualTo(400);
+                    assertThat(exception.getMessage())
+                            .isEqualTo("principal must not exceed 128 characters");
+                });
+    }
+
+    @Test
+    void updateRuleShouldRejectAPrincipalThatCannotFitItsColumnTest() {
+        AclRuleVO input = AclRuleVO.builder()
+                .id(1L)
+                .principal("p".repeat(129))
+                .resource("topic-1")
+                .build();
+
+        assertThatThrownBy(() -> aclService.updateRule(input, null))
+                .isInstanceOfSatisfying(BusinessException.class, exception -> {
+                    assertThat(exception.getCode()).isEqualTo(400);
+                    assertThat(exception.getMessage())
+                            .isEqualTo("principal must not exceed 128 characters");
+                });
+        verifyNoInteractions(aclRepository);
     }
 }

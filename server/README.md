@@ -79,6 +79,14 @@ org.apache.rocketmq.studio
 ### settings / audit
 通用设置（`rmq_settings`）、外部数据源配置与连通性测试、写操作审计。
 
+### 集成 HTTP 响应大小限制
+
+数据源连接测试与钉钉 / SMS Webhook 客户端的响应体上限为 **5 MiB（5,242,880 字节）**，
+与常规 Prometheus 查询的响应预算一致。该限制在字符串转换和 HTTP 错误处理前生效，
+同时覆盖成功及错误状态；缺少或低报 `Content-Length` 也不会绕过实际读取字节数检查。
+恰好达到上限的响应仍会被正常解析，超限的数据源测试返回失败，通知投递沿用现有重试及耗尽策略。
+连接 / 读取超时、URL 校验和禁止重定向策略保持不变。
+
 ## 分层与命名约定
 
 - **Controller → Service → Repository**：Controller 只做入参校验与 `Result` 包装；
@@ -117,3 +125,13 @@ mvn -B -ntp -Dtest=AuthServiceTest test  # 运行指定测试类；可替换为�
 禁止内部/商业版本号；禁用 `com.aliyun.openservices:ons-client`，客户端收发用开源
 `rocketmq-client`；云厂商管控面走 OpenAPI SDK（`alibabacloud-rocketmq20220801` /
 `tencentcloud-sdk-java-trocket`）。
+
+
+## 消费者线程栈诊断
+
+线程栈查询优先尝试所选实例的 Proxy，并保留直连客户端的 Broker 回退。
+只有查询路径明确未找到客户端时才返回 404；若 Proxy 查询失败且 Broker 未找到客户端，
+返回 502，表示无法确定诊断结果。该 502 只描述栈查询本身；实例解析等前置错误（例如实例不存在）
+在拿到 AdminClient 之前发生，保留各自的状态码与消息，实例不存在仍返回 404。
+取消查询保留线程中断并返回 503。
+成功响应中的空线程栈只表示客户端没有提供线程栈，不代表所有 Proxy 客户端都不支持采集。

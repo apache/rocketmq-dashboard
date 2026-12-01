@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import { isMockMode } from './dataMode';
 import * as messageApi from '../api/message';
 import { sortMessagesByStoreTimeDesc } from '../api/message';
@@ -41,7 +58,7 @@ export async function queryMessages(params: MessageQuery): Promise<MessageRecord
     let result = [...mockMessages];
     if (params.topic) result = result.filter((m) => m.topic === params.topic);
     if (params.tag) result = result.filter((m) => m.tag === params.tag);
-    if (params.key) result = result.filter((m) => m.key.includes(params.key!));
+    if (params.key) result = result.filter((m) => (m.key ?? '').includes(params.key!));
     if (params.msgId) result = result.filter((m) => m.msgId === params.msgId);
     if (params.startTime !== undefined) {
       result = result.filter((m) => toStoreTimestamp(m.storeTime) >= params.startTime!);
@@ -49,7 +66,7 @@ export async function queryMessages(params: MessageQuery): Promise<MessageRecord
     if (params.endTime !== undefined) {
       result = result.filter((m) => toStoreTimestamp(m.storeTime) <= params.endTime!);
     }
-    return sortMessagesByStoreTimeDesc((result as unknown as MessageRecord[]).map(cloneMessage));
+    return sortMessagesByStoreTimeDesc(result.map(cloneMessage));
   }
   return messageApi.queryMessages(params);
 }

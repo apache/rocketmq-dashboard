@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import { isMockMode } from './dataMode';
 import * as instanceApi from '../api/instance';
 import type {
@@ -55,7 +72,7 @@ export function listInstances(query: InstanceQuery = {}): Promise<Instance[]> {
 async function fetchInstances(query: InstanceQuery, mockMode: boolean): Promise<Instance[]> {
   if (mockMode) {
     const search = query.search?.trim().toLowerCase();
-    return mockInstances
+    const matches = mockInstances
       .filter((instance) => matchesType(instance, query.type))
       .filter(
         (instance) =>
@@ -65,6 +82,16 @@ async function fetchInstances(query: InstanceQuery, mockMode: boolean): Promise<
           ),
       )
       .map(copyInstance);
+    return matches.map((instance) =>
+      query.withCounts
+        ? { ...instance, resourceCountsAvailable: true }
+        : {
+            ...instance,
+            topicCount: 0,
+            consumerGroupCount: 0,
+            resourceCountsAvailable: false,
+          },
+    );
   }
   return instanceApi.listInstances(query);
 }
@@ -84,15 +111,33 @@ export async function getInstanceCapabilities(instanceId: string): Promise<Insta
   };
 }
 
+// InstanceService.createApacheInstance registers a manually created instance through
+// requireInstanceName/requireValidEndpoint: neither field may be blank and both are stored
+// trimmed. The registration dialog's `required` rules accept whitespace, so the mock store has
+// to run the same checks instead of keeping the raw value.
+function requireMockInstanceText(value: string | undefined, field: 'name' | 'endpoint'): string {
+  const trimmed = (value ?? '').trim();
+  if (!trimmed) {
+    throw new Error(`InstanceVO ${field} is required`);
+  }
+  return trimmed;
+}
+
 export async function createInstance(data: CreateInstanceRequest): Promise<Instance> {
   if (isMockMode()) {
+    const requestedName = data.name?.trim();
+    if (requestedName && mockInstances.some((instance) => instance.name.trim() === requestedName)) {
+      throw new Error(`Instance name already exists: ${requestedName}`);
+    }
     const cloudManaged = data.vendor === 'ALIYUN' || data.vendor === 'TENCENT';
     const instance: Instance = {
       id: Date.now(),
       ...data,
-      name: data.name || '',
+      name: cloudManaged ? data.name || '' : requireMockInstanceText(data.name, 'name'),
       type: cloudManaged ? 'CLOUD' : data.type || 'PROXY_CLUSTER',
-      endpoint: data.endpoint || '',
+      endpoint: cloudManaged
+        ? data.endpoint || ''
+        : requireMockInstanceText(data.endpoint, 'endpoint'),
       vendor: data.vendor || 'APACHE',
       remark: data.remark || '',
       topicCount: 0,

@@ -383,6 +383,11 @@ public class RocketMQDLQProvider implements DLQProvider {
                 .truncated(scanResult.truncated())
                 .failedQueueCount(scanResult.failedQueueCount())
                 .limit(RESEND_HARD_CAP)
+                // The selection is applied as a filter over the scanned window, so the sheet can be
+                // shorter than the selection (a message outside the window, or already resent by
+                // someone else); report both counts instead of letting the caller assume.
+                .exportedRows(messages.size())
+                .selectedRows(selected.size())
                 .build();
     }
 
@@ -708,7 +713,12 @@ public class RocketMQDLQProvider implements DLQProvider {
         if (normalized.length() <= MAX_FAILURE_REASON_LENGTH) {
             return normalized;
         }
-        return normalized.substring(0, MAX_FAILURE_REASON_LENGTH - 3) + "...";
+        int keep = MAX_FAILURE_REASON_LENGTH - 3;
+        // Preserve the UTF-16 response budget without keeping half a supplementary character.
+        if (Character.isHighSurrogate(normalized.charAt(keep - 1))) {
+            keep--;
+        }
+        return normalized.substring(0, keep) + "...";
     }
 
     /**

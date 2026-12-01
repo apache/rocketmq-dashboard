@@ -19,6 +19,7 @@ package org.apache.rocketmq.studio.ops.ai;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.rocketmq.studio.common.exception.BusinessException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
@@ -39,6 +40,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -52,6 +54,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 @Component
 public class OpenAiCompatibleLlmClient {
@@ -64,7 +67,7 @@ public class OpenAiCompatibleLlmClient {
     private static final String MODELS_PATH = "/models";
     private static final int MAX_RESPONSE_BODY_BYTES = 5 * 1024 * 1024;
     private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofMinutes(2);
-    private static final Set<String> SUPPORTED_PROVIDERS = Set.of("openai", "deepseek", "tongyi", "ollama");
+    private static final Set<String> SUPPORTED_PROVIDERS = Set.of("openai", "deepseek", "tongyi", "ollama", "anthropic");
 
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
@@ -96,7 +99,7 @@ public class OpenAiCompatibleLlmClient {
         try {
             HttpResponse<LimitedBody> response = httpClient.send(request, limitedBodyHandler());
             String responseBody = checkedBody(response.body());
-            if (response.statusCode() >= 400) {
+            if (isUpstreamFailure(response.statusCode())) {
                 throw upstreamException(response.statusCode(), responseBody);
             }
             return parseCompletion(responseBody);
@@ -117,11 +120,56 @@ public class OpenAiCompatibleLlmClient {
 
     public List<LlmModelItemVO> listModels(LlmConfigVO config) {
         validateModelListing(config);
-        HttpRequest request = getRequest(config, modelsUri(config));
+        LlmGatewayException last = null;
+        for (HttpRequest request : modelListingRequests(config)) {
+            try {
+                return fetchModels(request);
+            } catch (LlmGatewayException exception) {
+                last = exception;
+            }
+        }
+        throw last;
+    }
+
+    /**
+     * Anthropic-compatible gateways expose the model list at different paths: the native
+     * {@code /v1/models} under the configured base, or an OpenAI-compatible route at the
+     * origin ({@code /compatible-mode/v1/models} or {@code /v1/models}). Probe them in order
+     * and accept the first that answers; other providers use their single conventional path.
+     */
+    private List<HttpRequest> modelListingRequests(LlmConfigVO config) {
+        if (!"anthropic".equals(normalize(config.getProvider()))) {
+            return List.of(getRequest(config, modelsUri(config)));
+        }
+        URI base = URI.create(config.getApiBase().trim());
+        String origin = base.getScheme() + "://" + base.getRawAuthority();
+        List<URI> candidates = List.of(
+                LlmApiBase.endpoint(config.getApiBase(), "/v1/models"),
+                URI.create(origin + "/compatible-mode/v1/models"),
+                URI.create(origin + "/v1/models"));
+        List<HttpRequest> requests = new ArrayList<>();
+        for (URI uri : candidates) {
+            HttpRequest.Builder builder = HttpRequest.newBuilder()
+                    .uri(uri)
+                    .timeout(requestTimeout)
+                    .header("Accept", "application/json")
+                    .header("anthropic-version", "2023-06-01")
+                    .GET();
+            if (StringUtils.hasText(config.getApiKey())) {
+                String key = config.getApiKey().trim();
+                builder.header("Authorization", "Bearer " + key);
+                builder.header("x-api-key", key);
+            }
+            requests.add(builder.build());
+        }
+        return requests;
+    }
+
+    private List<LlmModelItemVO> fetchModels(HttpRequest request) {
         try {
             HttpResponse<LimitedBody> response = httpClient.send(request, limitedBodyHandler());
             String responseBody = checkedBody(response.body());
-            if (response.statusCode() >= 400) {
+            if (isUpstreamFailure(response.statusCode())) {
                 throw upstreamException(response.statusCode(), responseBody);
             }
             return parseModels(responseBody);
@@ -141,16 +189,51 @@ public class OpenAiCompatibleLlmClient {
     }
 
     public void stream(LlmConfigVO config, String prompt, String modelOverride, Consumer<String> tokenConsumer) {
+        streamConversation(config, List.of(), prompt, modelOverride, tokenConsumer);
+    }
+
+    /** Prior conversational content never acquires the authority of the formatting system message. */
+    public record ChatMessage(String role, String content) {
+        public ChatMessage {
+            if (!("user".equals(role) || "assistant".equals(role)) || content == null) {
+                throw new IllegalArgumentException("History messages require a user/assistant role and content");
+            }
+        }
+    }
+
+    public void streamConversation(LlmConfigVO config, List<ChatMessage> history, String prompt,
+                                   String modelOverride, Consumer<String> tokenConsumer) {
         validate(config);
         AiPayloadGuard.validateOutboundPrompt(prompt, effectiveModel(config, modelOverride));
         Map<String, Object> requestBody = requestBody(config, prompt, modelOverride, true);
+        if (history.size() > 64) {
+            throw new BusinessException(400, "LLM history must not exceed 64 messages");
+        }
+        List<Object> messages = new ArrayList<>();
+        messages.add(Map.of("role", "system", "content", MARKDOWN_SYSTEM_PROMPT));
+        int historyBytes = 0;
+        StringBuilder combined = new StringBuilder(prompt == null ? "" : prompt);
+        for (ChatMessage message : history) {
+            AiPayloadGuard.validateOutboundPrompt(message.content(), effectiveModel(config, modelOverride));
+            historyBytes += message.content().getBytes(StandardCharsets.UTF_8).length;
+            if (historyBytes > AiPayloadGuard.MAX_CONTEXT_BYTES) {
+                throw new BusinessException(400, "LLM history must not exceed "
+                        + AiPayloadGuard.MAX_CONTEXT_BYTES + " UTF-8 bytes");
+            }
+            messages.add(message);
+            combined.append(message.content());
+        }
+        AiPayloadGuard.validateOutboundPrompt(combined.toString(), effectiveModel(config, modelOverride));
+        messages.add(Map.of("role", "user", "content", StringUtils.hasText(prompt) ? prompt.trim() : ""));
+        requestBody.put("messages", messages);
         HttpRequest request = request(config, "text/event-stream", requestBody);
+        long startedAtNanos = System.nanoTime();
         try {
             HttpResponse<StreamBody> response = httpClient.send(request, streamBodyHandler());
-            if (response.statusCode() >= 400) {
+            if (isUpstreamFailure(response.statusCode())) {
                 throw upstreamException(response.statusCode(), checkedBody(response.body().errorBody()));
             }
-            parseStreamWithTimeout(response.body().stream(), tokenConsumer);
+            parseStreamWithTimeout(response.body().stream(), tokenConsumer, startedAtNanos);
         } catch (ResponseLimitException exception) {
             throw new LlmGatewayException(502, "llm.provider.response_too_large",
                     "LLM provider stream exceeded the maximum of " + exception.limitBytes() + " bytes",
@@ -170,7 +253,7 @@ public class OpenAiCompatibleLlmClient {
         }
     }
 
-    private void parseStreamWithTimeout(InputStream input, Consumer<String> tokenConsumer)
+    private void parseStreamWithTimeout(InputStream input, Consumer<String> tokenConsumer, long startedAtNanos)
             throws IOException, InterruptedException {
         FutureTask<Void> readerTask = new FutureTask<>(() -> {
             parseStream(input, tokenConsumer);
@@ -178,7 +261,10 @@ public class OpenAiCompatibleLlmClient {
         });
         Thread.ofVirtual().name("openai-sse-reader").start(readerTask);
         try {
-            readerTask.get(requestTimeout.toNanos(), TimeUnit.NANOSECONDS);
+            // The input-stream body handler returns after headers; their wait has already
+            // consumed part of the same request budget.
+            long remainingNanos = requestTimeout.toNanos() - (System.nanoTime() - startedAtNanos);
+            readerTask.get(remainingNanos, TimeUnit.NANOSECONDS);
         } catch (TimeoutException exception) {
             throw new HttpTimeoutException("LLM provider stream timed out");
         } catch (ExecutionException exception) {
@@ -214,8 +300,16 @@ public class OpenAiCompatibleLlmClient {
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(input, StandardCharsets.UTF_8))) {
             List<String> dataLines = new ArrayList<>();
+            boolean firstLine = true;
             String line;
             while ((line = reader.readLine()) != null) {
+                if (firstLine) {
+                    // SSE permits one UTF-8 BOM at the start of the stream, before any field name.
+                    if (line.startsWith("\uFEFF")) {
+                        line = line.substring(1);
+                    }
+                    firstLine = false;
+                }
                 if (line.isEmpty()) {
                     if (emitStreamEvent(dataLines, tokenConsumer)) {
                         return;
@@ -232,13 +326,19 @@ public class OpenAiCompatibleLlmClient {
         }
     }
 
+    private static boolean isUpstreamFailure(int statusCode) {
+        // Redirects are disabled on the client (Redirect.NEVER), so a 3xx answer means a
+        // misrouted request — an auth portal or a wrong scheme — not a payload to parse.
+        return statusCode < 200 || statusCode >= 300;
+    }
+
     private HttpResponse.BodyHandler<LimitedBody> limitedBodyHandler() {
         return responseInfo -> new LimitedBodySubscriber(responseBodyLimitBytes());
     }
 
     private HttpResponse.BodyHandler<StreamBody> streamBodyHandler() {
         return responseInfo -> {
-            if (responseInfo.statusCode() >= 400) {
+            if (isUpstreamFailure(responseInfo.statusCode())) {
                 return HttpResponse.BodySubscribers.mapping(
                         new LimitedBodySubscriber(responseBodyLimitBytes()), StreamBody::error);
             }
@@ -328,22 +428,7 @@ public class OpenAiCompatibleLlmClient {
     }
 
     private URI providerUri(LlmConfigVO config, String path) {
-        String baseUrl = normalizeApiBase(config.getApiBase());
-        return URI.create(baseUrl + path);
-    }
-
-    private String normalizeApiBase(String apiBase) {
-        String baseUrl = apiBase.trim();
-        while (baseUrl.endsWith("/")) {
-            baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
-        }
-        if (baseUrl.endsWith(CHAT_COMPLETIONS_PATH)) {
-            baseUrl = baseUrl.substring(0, baseUrl.length() - CHAT_COMPLETIONS_PATH.length());
-            while (baseUrl.endsWith("/")) {
-                baseUrl = baseUrl.substring(0, baseUrl.length() - 1);
-            }
-        }
-        return baseUrl;
+        return LlmApiBase.endpoint(config.getApiBase(), path);
     }
 
     private void validate(LlmConfigVO config) {
@@ -359,7 +444,7 @@ public class OpenAiCompatibleLlmClient {
         if (!supports(config)) {
             throw new LlmGatewayException(400, "llm.config.unsupported_provider",
                     "LLM provider is not supported by the OpenAI-compatible gateway",
-                    "Use one of: openai, deepseek, tongyi, ollama.");
+                    "Use one of: openai, deepseek, tongyi, ollama, anthropic.");
         }
         if (!StringUtils.hasText(config.getApiBase())) {
             throw new LlmGatewayException(400, "llm.config.missing_api_base",
@@ -380,7 +465,7 @@ public class OpenAiCompatibleLlmClient {
 
     private boolean isValidApiBase(String apiBase) {
         try {
-            URI uri = new URI(normalizeApiBase(apiBase));
+            URI uri = new URI(LlmApiBase.normalize(apiBase));
             String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
             return ("http".equals(scheme) || "https".equals(scheme)) && StringUtils.hasText(uri.getHost());
         } catch (IllegalArgumentException | URISyntaxException exception) {
@@ -401,11 +486,13 @@ public class OpenAiCompatibleLlmClient {
                         "LLM provider returned a malformed model response",
                         "Check whether the provider endpoint is compatible with OpenAI model listing.");
             }
-            List<LlmModelItemVO> models = new ArrayList<>();
+            record ListedModel(String id, String name, long created) { }
+            List<ListedModel> models = new ArrayList<>();
             data.forEach(item -> {
                 String id = item.isTextual() ? item.asText() : item.path("id").asText();
-                if (StringUtils.hasText(id)) {
-                    models.add(new LlmModelItemVO(id, item.path("name").asText(id)));
+                if (StringUtils.hasText(id) && isChatModel(id)) {
+                    models.add(new ListedModel(id, item.path("name").asText(id),
+                            item.path("created").asLong(0)));
                 }
             });
             if (models.isEmpty()) {
@@ -413,12 +500,26 @@ public class OpenAiCompatibleLlmClient {
                         "LLM provider returned no models",
                         "Check whether the configured account can access any models.");
             }
-            return models;
+            // Newest first; List.sort is stable, so models sharing a created timestamp keep
+            // the gateway's order.
+            models.sort(Comparator.comparingLong(ListedModel::created).reversed());
+            return models.stream()
+                    .map(model -> new LlmModelItemVO(model.id(), model.name()))
+                    .collect(Collectors.toList());
         } catch (JsonProcessingException exception) {
             throw new LlmGatewayException(502, "llm.provider.malformed_response",
                     "LLM provider returned a non-JSON model response",
                     "Check whether the provider endpoint is compatible with OpenAI model listing.", exception);
         }
+    }
+
+    // OpenAI-compatible listings carry no capability field, so non-chat modalities are
+    // recognized by id keywords only.
+    private static boolean isChatModel(String id) {
+        String lower = id.toLowerCase(Locale.ROOT);
+        return !(lower.contains("image") || lower.contains("video") || lower.contains("audio")
+                || lower.contains("tts") || lower.contains("asr") || lower.contains("whisper")
+                || lower.contains("dall-e"));
     }
 
     private String parseCompletion(String body) {

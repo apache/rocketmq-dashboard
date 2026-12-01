@@ -17,7 +17,7 @@
 
 import axios from 'axios';
 import { message } from 'antd';
-import { clearAuthSession } from '../stores/authStorage';
+import { clearAuthSession, currentSessionEpoch } from '../stores/authStorage';
 import { API_BASE_URL } from '../config';
 
 const SUCCESS_BUSINESS_CODES = new Set([0, 200]);
@@ -30,6 +30,23 @@ interface BusinessResponse {
 
 function isBusinessResponse(data: unknown): data is BusinessResponse {
   return typeof data === 'object' && data !== null;
+}
+
+/**
+ * A `responseType: 'blob'` request hands its error body back as a Blob, so the envelope is opaque
+ * to {@link getBusinessError}. The export endpoints answer their refusals with the same JSON
+ * envelope as everything else (e.g. "Audit log export exceeds the maximum of 10000 records"), and
+ * without this the caller surfaces axios's transport text instead.
+ */
+async function getBusinessErrorFromBlob(data: unknown): Promise<string | null> {
+  if (typeof Blob === 'undefined' || !(data instanceof Blob)) {
+    return null;
+  }
+  try {
+    return getBusinessError(JSON.parse(await data.text()));
+  } catch {
+    return null;
+  }
 }
 
 function getBusinessError(data: unknown): string | null {
@@ -78,9 +95,19 @@ function isPublicAuthRequest(url?: string): boolean {
   }
 }
 
-export function handleSessionUnauthorized(): void {
+export function handleSessionUnauthorized(requestEpoch?: number): void {
+  if (requestEpoch !== undefined && requestEpoch !== currentSessionEpoch()) {
+    // The 401 belongs to a login that has since been replaced; leave the current
+    // session and its redirect alone.
+    return;
+  }
   clearAuthSession();
-  window.location.href = '/login';
+  // Carry the page the operator was on so the login flow can return to it after
+  // re-authenticating; an expired session while already on /login must not self-reference.
+  const current = `${window.location.pathname}${window.location.search}`;
+  const target =
+    current && current !== '/login' ? `/login?redirect=${encodeURIComponent(current)}` : '/login';
+  window.location.href = target;
 }
 
 const client = axios.create({
@@ -89,19 +116,29 @@ const client = axios.create({
   withCredentials: true,
 });
 
+// Record the login each request belongs to so the response interceptor can tell a
+// late 401 from an earlier login apart from the current session expiring.
+client.interceptors.request.use((config) => {
+  Object.assign(config, { sessionEpoch: currentSessionEpoch() });
+  return config;
+});
+
 // Response interceptor: check business code and handle 401
 client.interceptors.response.use(
   (response) => {
     const errorMessage = getBusinessError(response.data);
     if (errorMessage) {
       message.error(errorMessage);
-      return Promise.reject(new Error(errorMessage));
+      const notified = new Error(errorMessage) as Error & { notified?: boolean };
+      notified.notified = true;
+      return Promise.reject(notified);
     }
     return response;
   },
-  (error) => {
+  async (error) => {
     if (error.response?.status === 401 && !isPublicAuthRequest(error.config?.url)) {
-      handleSessionUnauthorized();
+      const requestEpoch = (error.config as { sessionEpoch?: number } | undefined)?.sessionEpoch;
+      handleSessionUnauthorized(requestEpoch);
       return Promise.reject(error);
     }
     if (isCorsRejection(error)) {
@@ -111,7 +148,9 @@ client.interceptors.response.use(
       }
       return Promise.reject(error);
     }
-    const errorMessage = getBusinessError(error.response?.data);
+    const errorMessage =
+      getBusinessError(error.response?.data) ??
+      (await getBusinessErrorFromBlob(error.response?.data));
     if (errorMessage) {
       message.error(errorMessage);
       if (error instanceof Error) {

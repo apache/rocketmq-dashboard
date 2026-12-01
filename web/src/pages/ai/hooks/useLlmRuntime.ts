@@ -15,9 +15,10 @@
  * limitations under the License.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getLlmConfig, getLlmModels, type LlmConfig } from '../../../api/llm';
 import type { AgentEngine } from '../../../stores/engineStore';
+import { describeThrownMessage } from '../../../utils/apiError';
 
 /**
  * The provider runtime of the AI page: the LLM config, the selectable models and the current
@@ -55,6 +56,13 @@ export interface UseLlmRuntimeResult {
   selectedModel: string;
   /** Provider configured, enabled and a model selected: a send would be accepted. */
   llmReady: boolean;
+  /**
+   * Empty while the runtime loaded (or was never requested); the failure message otherwise. The
+   * caller keeps it on the page next to the composer: a runtime that could not be read is not a
+   * runtime that has nothing configured, and the composer is dead either way — the difference is
+   * whether the operator is told why and can retry.
+   */
+  error: string | null;
   setSelectedModel: (model: string) => void;
   /** Select a model and make sure it is among the options, e.g. one carried by a home-page draft. */
   selectModel: (model: string) => void;
@@ -68,8 +76,12 @@ export function useLlmRuntime(options: UseLlmRuntimeOptions): UseLlmRuntimeResul
   const { enabled } = options;
   const [config, setConfig] = useState<LlmConfig | null>(null);
   const [modelOptions, setModelOptions] = useState<ModelOption[]>([]);
+  // A catalog load can finish after the home-page draft was applied. Keep its
+  // added options separate so replacing the catalog does not discard them.
+  const [handoffModelOptions, setHandoffModelOptions] = useState<ModelOption[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [selectedModel, setSelectedModel] = useState('');
+  const [error, setError] = useState<string | null>(null);
 
   // Callbacks arrive as fresh closures on every render; a ref keeps `load` referentially stable so
   // the effect below runs once per `enabled` flip instead of on every render.
@@ -80,7 +92,7 @@ export function useLlmRuntime(options: UseLlmRuntimeOptions): UseLlmRuntimeResul
 
   const selectModel = useCallback((model: string) => {
     setSelectedModel(model);
-    setModelOptions((current) =>
+    setHandoffModelOptions((current) =>
       current.some((option) => option.value === model)
         ? current
         : [{ value: model, label: model }, ...current],
@@ -96,14 +108,17 @@ export function useLlmRuntime(options: UseLlmRuntimeOptions): UseLlmRuntimeResul
     if (!enabled) {
       setConfig(null);
       setModelOptions([]);
+      setHandoffModelOptions([]);
       setSelectedModel('');
       setModelsLoading(false);
+      setError(null);
       return;
     }
     setModelsLoading(true);
     try {
       const loaded = await getLlmConfig();
       if (requestId !== loadSeqRef.current) return;
+      setError(null);
       setConfig(loaded);
       if (isAgentEngine(loaded.engine)) optionsRef.current.onEngine?.(loaded.engine);
       if (loaded.model) setSelectedModel((current) => current || loaded.model);
@@ -120,8 +135,11 @@ export function useLlmRuntime(options: UseLlmRuntimeOptions): UseLlmRuntimeResul
       } else if (loaded.model) {
         setModelOptions([{ value: loaded.model, label: loaded.model }]);
       }
-    } catch (error) {
-      if (requestId === loadSeqRef.current) optionsRef.current.onError?.(error);
+    } catch (failure) {
+      if (requestId === loadSeqRef.current) {
+        setError(describeThrownMessage(failure));
+        optionsRef.current.onError?.(failure);
+      }
     } finally {
       if (requestId === loadSeqRef.current) setModelsLoading(false);
     }
@@ -137,13 +155,21 @@ export function useLlmRuntime(options: UseLlmRuntimeOptions): UseLlmRuntimeResul
   }, [load]);
 
   const llmReady = Boolean((config?.ready ?? config?.enabled) && selectedModel);
+  const selectableModelOptions = useMemo(() => {
+    const catalogIds = new Set(modelOptions.map((option) => option.value));
+    return [
+      ...handoffModelOptions.filter((option) => !catalogIds.has(option.value)),
+      ...modelOptions,
+    ];
+  }, [handoffModelOptions, modelOptions]);
 
   return {
     config,
-    modelOptions,
+    modelOptions: selectableModelOptions,
     modelsLoading,
     selectedModel,
     llmReady,
+    error,
     setSelectedModel,
     selectModel,
     reload: load,
