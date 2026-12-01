@@ -162,7 +162,15 @@ COPY server/scripts/legal-determinations.json ./scripts/legal-determinations.jso
 COPY server/legal/licenses ./legal/licenses
 COPY server/LICENSE server/NOTICE ./
 
-RUN mvn package -DskipTests
+# pom.xml lives at /app, so ${project.basedir}/.. is / — skip repo-root plugins (RAT, source-release).
+# LEGAL_GATE=0 also skips Maven's binary-license-gate to stay in sync with runtime check-jar below.
+ARG LEGAL_GATE=1
+RUN if [ "$LEGAL_GATE" = "1" ]; then \
+      mvn package -DskipTests -Drat.skip=true -Dassembly.skipAssembly=true; \
+    else \
+      echo "LEGAL_GATE=0: skipping Maven binary-license-gate; this image is not a release artifact"; \
+      mvn package -DskipTests -Drat.skip=true -Dassembly.skipAssembly=true -Dmaven.antrun.skip=true; \
+    fi
 
 # ------------------------------------------------------------------------------
 # Stage 4: runtime — default target (JAR built inside Docker)
