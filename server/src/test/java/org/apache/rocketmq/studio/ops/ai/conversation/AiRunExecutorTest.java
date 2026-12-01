@@ -433,7 +433,7 @@ class AiRunExecutorTest {
         original.finishReplay();
         replayExecutor.submit(new AiRunExecutor.RunContext(conversation, run, sink, handle,
                 LlmConfigVO.builder().engine(ENGINE).model("qwen3.8-max").enabled(true).build(),
-                ENGINE, "hello", null, false, Duration.ofSeconds(300), null));
+                ENGINE, "hello", null, false, Duration.ofSeconds(300), null, true));
 
         assertThat(reconnect.get()).isNotNull();
         assertThat(emitters).hasSize(2);
