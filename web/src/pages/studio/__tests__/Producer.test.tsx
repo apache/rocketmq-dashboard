@@ -232,7 +232,7 @@ describe('ProducerPage', () => {
     vi.mocked(fetchProducerGroups).mockRejectedValue(new Error('group lookup failed'));
     await user.type(groupInput, 'pay');
     await waitFor(() =>
-      expect(fetchProducerGroups.mock.calls.length).toBeGreaterThan(1),
+      expect(vi.mocked(fetchProducerGroups).mock.calls.length).toBeGreaterThan(1),
     );
     expect((await screen.findAllByText('获取生产者组列表失败')).length).toBeGreaterThan(0);
 
