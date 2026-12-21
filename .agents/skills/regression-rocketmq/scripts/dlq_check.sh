@@ -14,14 +14,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# 死信全链路回归：建 topic/group → Studio 发 3 条 → 必失败消费者重试进 DLQ →
-# Studio DLQ 接口可见 → 重投 → 清理。命名带时间戳，trap 保证收尾清理。
-# 依赖：目标机已有 deploy-rocketmq 模式 B/C 集群（容器网络 rocketmq_net + 镜像 apache-rocketmq:5.5.0）。
+# Full dead-letter chain regression: create topic/group -> send 3 messages via Studio
+# -> an always-failing consumer retries them into the DLQ -> visible through the Studio
+# DLQ API -> resend -> cleanup. Names carry a timestamp; a trap guarantees cleanup.
+# Requires a deploy-rocketmq mode B/C cluster on the target host (container network
+# rocketmq_net + image apache-rocketmq:5.5.0).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(dirname "$SCRIPT_DIR")"
-E2E_DIR="${E2E_DIR:-$SCRIPT_DIR/../../../../../../project/rocketmq-studio-docs/e2e-tests}"
+E2E_DIR="${E2E_DIR:-$SCRIPT_DIR/../../../../e2e-tests}"
 : "${SSH_TARGET:?need: export SSH_TARGET=<user>@<host> before running}"
 SSH="ssh -o BatchMode=yes $SSH_TARGET"
 NAMESRV="${NAMESRV:-rmq-nameserver:9876}"
@@ -29,19 +31,19 @@ RMQ_IMAGE="${RMQ_IMAGE:-apache-rocketmq:5.5.0}"
 REMOTE_DIR="${REMOTE_DIR:-/opt/e2e-dlq}"
 
 cd "$E2E_DIR"
-[[ -f .env ]] || { echo "FAIL 缺 $E2E_DIR/.env"; exit 1; }
+[[ -f .env ]] || { echo "FAIL missing $E2E_DIR/.env"; exit 1; }
 set -a; source .env; set +a
 export E2E_DIR
 
 TS="$(date +%s)"
 export TOPIC="E2EDlq_$TS" GROUP="E2EDlqGid_$TS" CONTAINER="rmq-e2e-failing-$TS"
 
-api() {  # api：stdin 里的 python 片段可直接用 session / BASE / INSTANCE（已登录）
+api() {  # python snippets on stdin can use session / BASE / INSTANCE (already logged in)
   python3 "$SCRIPT_DIR/_studio_client.py"
 }
 
 cleanup() {
-  echo "-- 清理 --"
+  echo "-- cleanup --"
   $SSH "docker rm -f $CONTAINER >/dev/null 2>&1" || true
   api <<'PY' || true
 import os
@@ -53,7 +55,7 @@ PY
 }
 trap cleanup EXIT
 
-echo "== 1. 建 topic/group 并发 3 条 =="
+echo "== 1. create topic/group and send 3 messages =="
 api <<'PY'
 import os
 topic, group = os.environ["TOPIC"], os.environ["GROUP"]
@@ -74,7 +76,7 @@ for i in range(3):
 print(f"  topic={topic} group={group} msgIds={ids}")
 PY
 
-echo "== 2. 起必失败消费者（maxReconsumeTimes=2，约 40s 进 DLQ）=="
+echo "== 2. start the always-failing consumer (maxReconsumeTimes=2, ~40s to DLQ) =="
 $SSH "mkdir -p $REMOTE_DIR"
 scp -q "$SKILL_DIR/assets/FailingConsumer.java" "$SSH_TARGET:$REMOTE_DIR/"
 $SSH "docker run -d --name $CONTAINER --network rocketmq_net -v $REMOTE_DIR:/clients:ro \
@@ -83,7 +85,7 @@ $SSH "docker run -d --name $CONTAINER --network rocketmq_net -v $REMOTE_DIR:/cli
 sleep 5
 $SSH "docker logs $CONTAINER 2>&1 | tail -2"
 
-echo "== 3. 等 DLQ 出现 3 条（最多 240s）=="
+echo "== 3. wait for 3 messages in the DLQ (up to 240s) =="
 api <<'PY'
 import os, time
 group = os.environ["GROUP"]
@@ -99,10 +101,10 @@ while time.time() < deadline:
         print(f"  DLQ group={group} messageCount={count} retryCount={hit.get('retryCount')} status={hit.get('status')}")
         break
     time.sleep(10)
-assert count >= 3, f"DLQ 未在 240s 内攒到 3 条（最后 count={count}）"
+assert count >= 3, f"DLQ did not accumulate 3 messages within 240s (last count={count})"
 PY
 
-echo "== 4. 重投并确认消费者再次收到 =="
+echo "== 4. resend and confirm the consumer receives again =="
 before=$($SSH "docker logs $CONTAINER 2>&1 | grep -c fail-consume" || true)
 api <<'PY'
 import os, time
@@ -113,20 +115,21 @@ body = session.post(f"{BASE}/api/dlq/resend", json={
 assert body.get("code") == 200, f"resend: {body}"
 result = body.get("data") or {}
 print(f"  resend -> {result}")
-# 200 只说明请求被接受：PARTIAL 和 scanIncomplete 也返回 200，而 SUCCESS 也可能
-# 描述少于本次回归发送的 3 条。只有完整重投全部 3 条才算通过。
+# A 200 only means the request was accepted: PARTIAL and scanIncomplete also return
+# 200, and even SUCCESS may describe fewer than the 3 messages this round sent.
+# Only a complete resend of all 3 counts as a pass.
 expected = {"outcome": "SUCCESS", "matched": 3, "resent": 3, "failed": 0}
 actual = {key: result.get(key) for key in expected}
 scan_incomplete = bool(result.get("scanIncomplete", False))
 failed_queues = result.get("failedQueueCount", 0) or 0
 if actual != expected or scan_incomplete or failed_queues:
     raise SystemExit(
-        f"FAIL 重投未完整成功: {actual}, scanIncomplete={scan_incomplete}, "
+        f"FAIL resend incomplete: {actual}, scanIncomplete={scan_incomplete}, "
         f"failedQueueCount={failed_queues}")
 PY
 sleep 15
 after=$($SSH "docker logs $CONTAINER 2>&1 | grep -c fail-consume" || true)
-echo "  fail-consume 次数 $before -> $after"
-[[ "$after" -gt "$before" ]] || { echo "FAIL 重投后消费者没有再次收到"; exit 1; }
+echo "  fail-consume count $before -> $after"
+[[ "$after" -gt "$before" ]] || { echo "FAIL consumer did not receive the resent messages"; exit 1; }
 
-echo "PASS 死信链路：发送 → 重试 → DLQ → 重投 全通"
+echo "PASS dead-letter chain: send -> retry -> DLQ -> resend all verified"

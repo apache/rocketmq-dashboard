@@ -160,11 +160,11 @@ scan_incomplete='{"code":200,"data":{"matched":3,"resent":3,"failed":0,"outcome"
 short_success='{"code":200,"data":{"matched":2,"resent":2,"failed":0,"outcome":"SUCCESS","scanIncomplete":false,"failedQueueCount":0}}'
 
 failed=0
-run_case complete-success 0 "$complete" "PASS 死信链路" || failed=1
-run_case partial 1 "$partial" "FAIL 重投未完整成功" || failed=1
-run_case scan-incomplete 1 "$scan_incomplete" "FAIL 重投未完整成功" || failed=1
-run_case short-success 1 "$short_success" "FAIL 重投未完整成功" || failed=1
-run_case consumer-still-missing 1 "$complete" "FAIL 重投后消费者没有再次收到" 0 || failed=1
+run_case complete-success 0 "$complete" "PASS dead-letter chain" || failed=1
+run_case partial 1 "$partial" "FAIL resend incomplete" || failed=1
+run_case scan-incomplete 1 "$scan_incomplete" "FAIL resend incomplete" || failed=1
+run_case short-success 1 "$short_success" "FAIL resend incomplete" || failed=1
+run_case consumer-still-missing 1 "$complete" "FAIL consumer did not receive the resent messages" 0 || failed=1
 
 if [ "$failed" -ne 0 ]; then
   echo "dlq_check regression: FAIL" >&2
