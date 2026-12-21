@@ -14,15 +14,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# 跑 studio-docs 的 e2e 套件（默认排除 cloud 用例）。先清遗留资源，避免上一轮的
-# 告警规则/ topic / group 让本轮创建类用例 409。用法：run_e2e.sh [pytest 参数...]
+# Run the in-repo e2e suite (cloud cases excluded by default). Cleans leftover
+# resources first so alert rules / topics / groups from a crashed earlier round
+# do not make this round's create cases return 409. Usage: run_e2e.sh [pytest args...]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-E2E_DIR="${E2E_DIR:-$SCRIPT_DIR/../../../../../../project/rocketmq-studio-docs/e2e-tests}"
+E2E_DIR="${E2E_DIR:-$SCRIPT_DIR/../../../../e2e-tests}"
 
 cd "$E2E_DIR"
-[[ -f .env ]] || { echo "FAIL 缺 $E2E_DIR/.env：cp env.example .env 并填值后重跑"; exit 1; }
+[[ -f .env ]] || { echo "FAIL missing $E2E_DIR/.env: cp env.example .env, fill in values and rerun"; exit 1; }
 set -a; source .env; set +a
 export E2E_DIR
 
