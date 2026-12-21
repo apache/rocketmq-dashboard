@@ -75,6 +75,7 @@ import {
   createNameserverRegistry,
   deleteNameserverRegistry,
   getBrokerConfigDiff,
+  getCluster,
   getNameServerConfigDiff,
   listClusters,
   listK8sCerts,
@@ -166,7 +167,13 @@ const ClusterPage = () => {
   const [proxySearch, setProxySearch] = useState('');
 
   const [configModalOpen, setConfigModalOpen] = useState(false);
-  const [selectedCluster, setSelectedCluster] = useState<ClusterInfo | null>(null);
+  const [configTarget, setConfigTarget] = useState<{
+    cluster: ClusterInfo;
+    instanceId?: string;
+    config: ClusterConfig;
+    mockMode: boolean;
+  } | null>(null);
+  const [configLoadingCluster, setConfigLoadingCluster] = useState<ClusterInfo | null>(null);
   const [configPreview, setConfigPreview] = useState<ClusterConfigPreviewResult | null>(null);
   /** The flush mode the Broker actually runs with when the config modal opens. */
   const [initialFlushDisk, setInitialFlushDisk] = useState<string | null>(null);
@@ -227,6 +234,7 @@ const ClusterPage = () => {
   const nsConfigDiffRequest = useRequestGeneration();
   const brokerConfigDiffRequest = useRequestGeneration();
   const connectionTestRequest = useRequestGeneration();
+  const configLoadRequest = useRequestGeneration();
   const configPreviewRequest = useRequestGeneration();
 
   const loadRegistryClusters = useCallback(async () => {
@@ -301,10 +309,12 @@ const ClusterPage = () => {
       nsConfigDiffRequest.invalidate();
       brokerConfigDiffRequest.invalidate();
       connectionTestRequest.invalidate();
+      configLoadRequest.invalidate();
       configPreviewRequest.invalidate();
     },
     [
       brokerConfigDiffRequest,
+      configLoadRequest,
       configPreviewRequest,
       connectionTestRequest,
       k8sCertsRequest,
@@ -731,42 +741,85 @@ const ClusterPage = () => {
   };
 
   // Broker config handler
-  const handleConfigOpen = (cluster: ClusterInfo) => {
-    const cfg: ClusterConfig = cluster.config ?? ({} as ClusterConfig);
-    configPreviewRequest.invalidate();
-    setSelectedCluster(cluster);
-    setConfigPreview(null);
-    setConfigPreviewLoading(false);
-    setConfigSubmitting(false);
-    setInitialFlushDisk(cfg.flushDiskType ?? 'ASYNC_FLUSH');
-    configForm.setFieldsValue({
-      flushDiskType: cfg.flushDiskType ?? 'ASYNC_FLUSH',
-      autoCreateTopicEnable: cfg.autoCreateTopicEnable ?? false,
-      autoCreateSubscriptionGroup: cfg.autoCreateSubscriptionGroup ?? false,
-      maxMessageSizeMB: Math.round((cfg.maxMessageSize ?? 4194304) / 1048576),
-      fileReservedTime: cfg.fileReservedTime ?? 72,
-      writeQueueNums: cfg.writeQueueNums ?? 8,
-      readQueueNums: cfg.readQueueNums ?? 8,
-      brokerPermission: cfg.brokerPermission ?? 6,
-    });
-    // setFieldsValue marks fields touched; only a user edit should replace the original bytes.
-    configForm.setFields([{ name: 'maxMessageSizeMB', touched: false }]);
-    setConfigModalOpen(true);
+  const handleConfigOpen = async (cluster: ClusterInfo) => {
+    const requestId = configLoadRequest.begin();
+    const mockMode = isMockMode();
+    // Registry rows are global, while the default/route instance drives only the
+    // topbar refresh. Match the row's entire registered endpoint, not its broker
+    // cluster ID (which another NameServer may report) or part of an address list.
+    const endpoint = safeText(cluster.endpoint);
+    const owners = endpoint
+      ? apacheInstancesRef.current.filter((instance) => instance.endpoint === endpoint)
+      : [];
+    const instanceId = owners.length === 1 ? owners[0].name : undefined;
+    if (!mockMode && !instanceId) {
+      setConfigLoadingCluster(null);
+      message.error(t('cluster.configInstanceUnresolved'));
+      return;
+    }
+
+    setConfigLoadingCluster(cluster);
+    try {
+      // The registry probe reports topology and may not include configuration.
+      // Don't initialise a writable form from fallback values in that case.
+      const cfg = cluster.config ?? (await getCluster(cluster.id, instanceId)).config;
+      if (!configLoadRequest.isCurrent(requestId) || mockMode !== isMockMode()) return;
+      if (
+        !cfg ||
+        !cfg.flushDiskType ||
+        typeof cfg.autoCreateTopicEnable !== 'boolean' ||
+        typeof cfg.autoCreateSubscriptionGroup !== 'boolean' ||
+        ![
+          cfg.maxMessageSize,
+          cfg.fileReservedTime,
+          cfg.writeQueueNums,
+          cfg.readQueueNums,
+          cfg.brokerPermission,
+        ].every(Number.isFinite)
+      ) {
+        message.error(t('cluster.configReadFailed'));
+        return;
+      }
+
+      configPreviewRequest.invalidate();
+      setConfigTarget({ cluster, instanceId, config: cfg, mockMode });
+      setConfigPreview(null);
+      setConfigPreviewLoading(false);
+      setConfigSubmitting(false);
+      setInitialFlushDisk(cfg.flushDiskType);
+      configForm.setFieldsValue({
+        flushDiskType: cfg.flushDiskType,
+        autoCreateTopicEnable: cfg.autoCreateTopicEnable,
+        autoCreateSubscriptionGroup: cfg.autoCreateSubscriptionGroup,
+        maxMessageSizeMB: Math.round(cfg.maxMessageSize / 1048576),
+        fileReservedTime: cfg.fileReservedTime,
+        writeQueueNums: cfg.writeQueueNums,
+        readQueueNums: cfg.readQueueNums,
+        brokerPermission: cfg.brokerPermission,
+      });
+      // setFieldsValue marks fields touched; only a user edit should replace the original bytes.
+      configForm.setFields([{ name: 'maxMessageSizeMB', touched: false }]);
+      setConfigModalOpen(true);
+    } catch {
+      if (configLoadRequest.isCurrent(requestId)) message.error(t('cluster.configReadFailed'));
+    } finally {
+      if (configLoadRequest.isCurrent(requestId)) setConfigLoadingCluster(null);
+    }
   };
 
   const buildConfigUpdateRequest = (
     values: ClusterConfigFormValues,
   ): ClusterConfigRequest | null => {
-    if (!selectedCluster) return null;
+    if (!configTarget || configTarget.mockMode !== isMockMode()) return null;
     const { maxMessageSizeMB, ...configValues } = values;
     return {
-      id: selectedCluster.id,
-      instanceId: selectedInstanceIdRef.current,
-      ...(selectedCluster.config ?? {}),
+      ...configTarget.config,
       ...configValues,
+      id: configTarget.cluster.id,
+      instanceId: configTarget.instanceId,
       maxMessageSize: configForm.isFieldTouched('maxMessageSizeMB')
         ? maxMessageSizeMB * 1048576
-        : (selectedCluster.config?.maxMessageSize ?? 4194304),
+        : configTarget.config.maxMessageSize,
     };
   };
 
@@ -852,6 +905,10 @@ const ClusterPage = () => {
     configPreviewRequest.invalidate();
     setConfigPreview(null);
     setConfigPreviewLoading(false);
+    if (!configTarget || configTarget.mockMode !== isMockMode()) {
+      releaseConfigSubmitLock();
+      return;
+    }
     setConfigSubmitting(true);
     try {
       const result = await updateClusterConfig(request);
@@ -1460,7 +1517,8 @@ const ClusterPage = () => {
               icon={<SettingOutlined />}
               aria-label={t('cluster.config')}
               style={{ borderColor: '#1677ff', color: '#1677ff' }}
-              onClick={() => handleConfigOpen(record.cluster)}
+              loading={configLoadingCluster === record.cluster}
+              onClick={() => void handleConfigOpen(record.cluster)}
             >
               {t('cluster.config')}
             </Button>
@@ -1508,9 +1566,9 @@ const ClusterPage = () => {
           />
         </Card>
 
-        {selectedCluster && (
+        {configTarget && (
           <Modal
-            title={t('cluster.configTitle', { name: selectedCluster.name })}
+            title={t('cluster.configTitle', { name: configTarget.cluster.name })}
             open={configModalOpen}
             onCancel={() => {
               configPreviewRequest.invalidate();
