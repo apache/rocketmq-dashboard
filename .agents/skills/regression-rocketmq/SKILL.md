@@ -1,6 +1,6 @@
 ---
 name: regression-rocketmq
-description: Real-environment regression for RocketMQ Studio. Trigger when the user asks to regress Studio, run the full Studio functional tests, verify dead-letter / send-receive / trace, validate before a release, or says regression-rocketmq. Flow: environment check -> start or verify an open-source cluster with deploy-rocketmq (optionally a Kubernetes cluster when kubectl is configured) -> clean leftovers -> run the e2e suite -> full dead-letter chain -> send/receive and trace spot checks -> write a report.
+description: "Real-environment regression for RocketMQ Studio. Trigger when the user asks to regress Studio, run the full Studio functional tests, verify dead-letter / send-receive / trace, validate before a release, or says regression-rocketmq. Flow: environment check -> start or verify an open-source cluster with deploy-rocketmq (optionally a Kubernetes cluster when kubectl is configured) -> clean leftovers -> run the e2e suite -> full dead-letter chain -> send/receive and trace spot checks -> write a report."
 ---
 
 # RocketMQ Studio real-environment regression

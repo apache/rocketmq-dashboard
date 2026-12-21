@@ -1,6 +1,6 @@
 ---
 name: deploy-rocketmq
-description: Deploy RocketMQ Studio and open-source RocketMQ. Trigger when the user asks to deploy Studio, deploy Studio to a remote/test machine, update a remote Studio, deploy a standalone open-source RocketMQ cluster, deploy RocketMQ test clients, or set up a Studio test cluster. Three modes share one pipeline: pack the source locally, copy it to the target host, build images and start services there.
+description: "Deploy RocketMQ Studio and open-source RocketMQ. Trigger when the user asks to deploy Studio, deploy Studio to a remote/test machine, update a remote Studio, deploy a standalone open-source RocketMQ cluster, deploy RocketMQ test clients, or set up a Studio test cluster. Three modes share one pipeline: pack the source locally, copy it to the target host, build images and start services there."
 ---
 
 # Deploy RocketMQ Studio / open-source RocketMQ
