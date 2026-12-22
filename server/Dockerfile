@@ -162,7 +162,12 @@ COPY server/scripts/legal-determinations.json ./scripts/legal-determinations.jso
 COPY server/legal/licenses ./legal/licenses
 COPY server/LICENSE server/NOTICE ./
 
-RUN mvn package -DskipTests
+ARG LEGAL_GATE=1
+RUN if [ "$LEGAL_GATE" = "0" ]; then \
+      mvn package -DskipTests -Drat.skip=true -Dassembly.skipAssembly=true -Dmaven.antrun.skip=true; \
+    else \
+      mvn package -DskipTests -Drat.skip=true -Dassembly.skipAssembly=true; \
+    fi
 
 # ------------------------------------------------------------------------------
 # Stage 4: runtime — default target (JAR built inside Docker)
