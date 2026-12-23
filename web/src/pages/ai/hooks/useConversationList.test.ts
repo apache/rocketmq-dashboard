@@ -27,9 +27,10 @@ vi.mock('../../../api/aiConversations', () => ({
 import { listConversations, type PageResult } from '../../../api/aiConversations';
 
 /**
- * Server-paged history: the two behaviours a rewrite most easily loses are the requestId guard (a
- * slow response for an older query overwriting a newer one) and the "any filter change jumps back to
- * page 1" rule, because page 7 of a different search does not exist.
+ * Server-paged history: the behaviours a rewrite most easily loses are the requestId guard (a
+ * slow response for an older query overwriting a newer one) and the "any filter change jumps back
+ * to page 1" rule, because page 7 of a different search does not exist. Also covered: clamping the
+ * page when a shrinking server total leaves it past the last page.
  */
 
 const listMock = vi.mocked(listConversations);
@@ -80,7 +81,8 @@ describe('useConversationList', () => {
   });
 
   it('forwardsPagingSearchAndTheArchivedFilterTest', async () => {
-    listMock.mockResolvedValue(resultPage([], 0, 1));
+    // total must cover page 3, otherwise the hook clamps the page back to the last valid one.
+    listMock.mockResolvedValue(resultPage([], 45, 3));
 
     const { result } = renderHook(() => useConversationList(10));
     await waitFor(() => expect(result.current.loading).toBe(false));
@@ -102,7 +104,8 @@ describe('useConversationList', () => {
   });
 
   it('jumpsBackToTheFirstPageWhenAFilterChangesTest', async () => {
-    listMock.mockResolvedValue(resultPage([], 0, 1));
+    // total must cover pages 4 and 5, otherwise the hook clamps the page back to page 1.
+    listMock.mockResolvedValue(resultPage([], 100, 1));
 
     const { result } = renderHook(() => useConversationList());
     await waitFor(() => expect(result.current.loading).toBe(false));
@@ -163,6 +166,133 @@ describe('useConversationList', () => {
       search: undefined,
       archived: false,
     });
+  });
+
+  it('reloadsTheCurrentQueryFromAnEarlierCallbackTest', async () => {
+    listMock.mockImplementation(async (query) => {
+      const page = query?.page ?? 1;
+      const prefix = query?.search ?? '全部';
+      const items = Array.from({ length: 15 }, (_, index) => {
+        const id = (page - 1) * 15 + index + 1;
+        return listItem(id, `${prefix} ${id}`);
+      });
+      return resultPage(items, 30, page);
+    });
+    const { result } = renderHook(() => useConversationList());
+    await waitFor(() => expect(result.current.items).toHaveLength(15));
+    const reloadBeforeQueryChange = result.current.reload;
+    await act(async () => {
+      result.current.setSearch('归档');
+      result.current.setArchived(true);
+      result.current.setPage(2);
+    });
+    await waitFor(() => expect(result.current.items[0]?.title).toBe('归档 16'));
+    const callsBeforeReload = listMock.mock.calls.length;
+    await act(async () => reloadBeforeQueryChange());
+    await waitFor(() => expect(listMock.mock.calls.length).toBeGreaterThan(callsBeforeReload));
+    expect(listMock).toHaveBeenLastCalledWith({
+      page: 2,
+      size: 15,
+      search: '归档',
+      archived: true,
+    });
+    expect(result.current.items[0]?.title).toBe('归档 16');
+    expect(result.current.page).toBe(2);
+    expect(result.current.search).toBe('归档');
+    expect(result.current.archived).toBe(true);
+  });
+
+  it.each(['success', 'failure'])(
+    'keepsTheReloadResultWhenAnEarlierReadSettlesTest: %s',
+    async (outcome) => {
+      let resolveEarlier!: (value: PageResult<AiConversationListItemVO>) => void;
+      let rejectEarlier!: (error: Error) => void;
+      const earlier = new Promise<PageResult<AiConversationListItemVO>>((resolve, reject) => {
+        resolveEarlier = resolve;
+        rejectEarlier = reject;
+      });
+      listMock
+        .mockReturnValueOnce(earlier)
+        .mockResolvedValue(resultPage([listItem(9, '最新会话')], 1, 1));
+      const { result } = renderHook(() => useConversationList());
+      await waitFor(() => expect(listMock).toHaveBeenCalledTimes(1));
+      await act(async () => result.current.reload());
+      await waitFor(() => expect(result.current.items[0]?.title).toBe('最新会话'));
+      await act(async () => {
+        if (outcome === 'success') {
+          resolveEarlier(resultPage([listItem(7, '旧会话')], 1, 1));
+        } else {
+          rejectEarlier(new Error('旧查询失败'));
+        }
+      });
+      expect(listMock).toHaveBeenCalledTimes(2);
+      expect(result.current.items[0]?.title).toBe('最新会话');
+      expect(result.current.error).toBe('');
+      expect(result.current.loading).toBe(false);
+    },
+  );
+
+  it('doesNotReloadAListAfterItsViewUnmountsTest', async () => {
+    listMock.mockResolvedValue(resultPage([listItem(7, '查看集群状态')], 1, 1));
+    const { result, unmount } = renderHook(() => useConversationList());
+    await waitFor(() => expect(result.current.items).toHaveLength(1));
+    const reloadBeforeUnmount = result.current.reload;
+    unmount();
+    await act(async () => reloadBeforeUnmount());
+    expect(listMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('clampsThePageWhenTheServerTotalShrinksTest', async () => {
+    const firstPage = Array.from({ length: 15 }, (_, i) => listItem(i + 1, `会话 ${i + 1}`));
+    listMock
+      .mockResolvedValueOnce(resultPage(firstPage, 16, 1))
+      .mockResolvedValueOnce(resultPage([], 1, 2)) // page 2 no longer exists after the shrink
+      .mockResolvedValueOnce(resultPage([listItem(1, '仅剩一条')], 1, 1));
+
+    const { result } = renderHook(() => useConversationList());
+    await waitFor(() => expect(result.current.items).toHaveLength(15));
+
+    await act(async () => {
+      result.current.setPage(2);
+    });
+
+    // The out-of-range page is discarded and the last valid page is re-queried.
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(3));
+    expect(listMock).toHaveBeenLastCalledWith({
+      page: 1,
+      size: 15,
+      search: undefined,
+      archived: false,
+    });
+    expect(result.current.page).toBe(1);
+    expect(result.current.total).toBe(1);
+    expect(result.current.items.map((row) => row.id)).toEqual([1]);
+  });
+
+  it('fallsBackToTheFirstPageWhenTheListBecomesEmptyTest', async () => {
+    const firstPage = Array.from({ length: 15 }, (_, i) => listItem(i + 1, `会话 ${i + 1}`));
+    listMock
+      .mockResolvedValueOnce(resultPage(firstPage, 16, 1))
+      .mockResolvedValueOnce(resultPage([], 0, 2))
+      .mockResolvedValueOnce(resultPage([], 0, 1));
+
+    const { result } = renderHook(() => useConversationList());
+    await waitFor(() => expect(result.current.items).toHaveLength(15));
+
+    await act(async () => {
+      result.current.setPage(2);
+    });
+
+    await waitFor(() => expect(listMock).toHaveBeenCalledTimes(3));
+    expect(listMock).toHaveBeenLastCalledWith({
+      page: 1,
+      size: 15,
+      search: undefined,
+      archived: false,
+    });
+    expect(result.current.page).toBe(1);
+    expect(result.current.total).toBe(0);
+    expect(result.current.items).toEqual([]);
   });
 
   it('reportsTheServerMessageAndEmptiesTheListOnFailureTest', async () => {

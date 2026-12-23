@@ -30,6 +30,7 @@ import org.apache.rocketmq.remoting.protocol.heartbeat.SubscriptionData;
 import org.apache.rocketmq.remoting.protocol.route.BrokerData;
 import org.apache.rocketmq.remoting.protocol.route.QueueData;
 import org.apache.rocketmq.remoting.protocol.route.TopicRouteData;
+import org.apache.rocketmq.studio.common.util.LikePatterns;
 import org.apache.rocketmq.studio.cluster.broker.MqAdminExtFactory;
 import org.apache.rocketmq.studio.cluster.broker.RuntimeAdminClientResolver;
 import org.apache.rocketmq.studio.common.exception.BusinessException;
@@ -52,6 +53,7 @@ import org.apache.rocketmq.studio.instance.group.SubscriptionEntryVO;
 import org.apache.rocketmq.studio.instance.topic.BrokerRouteVO;
 import org.apache.rocketmq.studio.instance.topic.TopicConsumerVO;
 import org.apache.rocketmq.studio.instance.topic.TopicConsumerPageVO;
+import org.apache.rocketmq.studio.instance.topic.TopicProperties;
 import org.apache.rocketmq.studio.instance.topic.TopicVO;
 import org.apache.rocketmq.studio.persistence.entity.RmqGroup;
 import org.apache.rocketmq.studio.persistence.entity.RmqTopic;
@@ -65,6 +67,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -77,6 +80,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Real MetadataProvider implementation.
@@ -113,6 +117,7 @@ public class RocketMQMetadataProvider implements MetadataProvider {
     private final RmqTopicMapper topicMapper;
     private final RmqGroupMapper groupMapper;
     private final RuntimeAdminClientResolver runtimeAdminClientResolver;
+    private final TopicProperties topicProperties;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ProxyConsumerResolver proxyConsumerResolver;
@@ -142,6 +147,8 @@ public class RocketMQMetadataProvider implements MetadataProvider {
     public List<TopicVO> listTopics(String instanceId, String clusterId, String type, String search) {
         String configuredCluster = StringUtils.hasText(instanceId)
                 ? runtimeAdminClientResolver.configuredClusterName(instanceId) : null;
+        String literalSearch = LikePatterns.escape(search);
+        List<String> typeFilter = resolveTopicTypeFilter(type);
         LambdaQueryWrapper<RmqTopic> query = new LambdaQueryWrapper<RmqTopic>()
                 .and(instanceId != null, scope -> {
                     scope.eq(RmqTopic::getInstanceId, normalizeMetadataScope(instanceId));
@@ -152,8 +159,8 @@ public class RocketMQMetadataProvider implements MetadataProvider {
                     }
                 })
                 .eq(StringUtils.hasText(clusterId), RmqTopic::getClusterId, clusterId)
-                .eq(StringUtils.hasText(type), RmqTopic::getTopicType, type)
-                .like(StringUtils.hasText(search), RmqTopic::getName, search)
+                .in(!typeFilter.isEmpty(), RmqTopic::getTopicType, typeFilter)
+                .like(StringUtils.hasText(search), RmqTopic::getName, literalSearch)
                 .orderByAsc(RmqTopic::getName);
 
         List<TopicVO> result = new ArrayList<>();
@@ -171,6 +178,8 @@ public class RocketMQMetadataProvider implements MetadataProvider {
             String search, int page, int pageSize) {
         String configuredCluster = StringUtils.hasText(instanceId)
                 ? runtimeAdminClientResolver.configuredClusterName(instanceId) : null;
+        String literalSearch = LikePatterns.escape(search);
+        List<String> typeFilter = resolveTopicTypeFilter(type);
         LambdaQueryWrapper<RmqTopic> query = new LambdaQueryWrapper<RmqTopic>()
                 .and(instanceId != null, scope -> {
                     scope.eq(RmqTopic::getInstanceId, normalizeMetadataScope(instanceId));
@@ -181,12 +190,15 @@ public class RocketMQMetadataProvider implements MetadataProvider {
                     }
                 })
                 .eq(StringUtils.hasText(clusterId), RmqTopic::getClusterId, clusterId)
-                .eq(StringUtils.hasText(type), RmqTopic::getTopicType, type)
-                .like(StringUtils.hasText(search), RmqTopic::getName, search)
+                .in(!typeFilter.isEmpty(), RmqTopic::getTopicType, typeFilter)
+                .like(StringUtils.hasText(search), RmqTopic::getName, literalSearch)
                 .notIn(RmqTopic::getName, TopicValidator.getSystemTopicSet())
-                .notLikeRight(RmqTopic::getName, "rmq_sys_")
-                .notLikeRight(RmqTopic::getName, "%RETRY%")
-                .notLikeRight(RmqTopic::getName, "%DLQ%")
+                // Escape the LIKE metacharacters inside the literal system prefixes so the
+                // trailing wildcard added by notLikeRight is the only pattern character; this
+                // keeps paged listings aligned with the literal prefix checks in SystemTopicFilter.
+                .notLikeRight(RmqTopic::getName, "rmq\\_sys\\_")
+                .notLikeRight(RmqTopic::getName, "\\%RETRY\\%")
+                .notLikeRight(RmqTopic::getName, "\\%DLQ\\%")
                 .orderByAsc(RmqTopic::getName, RmqTopic::getId);
         Page<RmqTopic> result = topicMapper.selectPage(new Page<>(page, pageSize), query);
         return PageResult.of(result.getRecords().stream().map(this::toTopicVO).toList(),
@@ -209,12 +221,31 @@ public class RocketMQMetadataProvider implements MetadataProvider {
         return vo;
     }
 
+    /**
+     * Rows keep the raw broker type, while {@link #parseTopicType(String)} collapses MIXED to NORMAL
+     * when the switch is off, so filtering by NORMAL must also match the stored MIXED rows.
+     */
+    List<String> resolveTopicTypeFilter(String type) {
+        if (!StringUtils.hasText(type)) {
+            return List.of();
+        }
+        if (!topicProperties.isMixedTypeEnabled() && TopicType.NORMAL.name().equalsIgnoreCase(type)) {
+            return List.of(TopicType.NORMAL.name(), TopicType.MIXED.name());
+        }
+        return List.of(type);
+    }
+
     private TopicType parseTopicType(String type) {
         if (!StringUtils.hasText(type)) {
             return TopicType.NORMAL;
         }
         try {
-            return TopicType.valueOf(type);
+            TopicType parsed = TopicType.valueOf(type);
+            if (parsed == TopicType.MIXED && !topicProperties.isMixedTypeEnabled()) {
+                log.debug("MIXED topic type is disabled, falling back to NORMAL");
+                return TopicType.NORMAL;
+            }
+            return parsed;
         } catch (IllegalArgumentException ex) {
             log.debug("Unknown topic type {}, falling back to NORMAL", type);
             return TopicType.NORMAL;
@@ -241,6 +272,7 @@ public class RocketMQMetadataProvider implements MetadataProvider {
     public List<ConsumerGroupVO> listConsumerGroups(String instanceId, String clusterId, String search) {
         String configuredCluster = StringUtils.hasText(instanceId)
                 ? runtimeAdminClientResolver.configuredClusterName(instanceId) : null;
+        String literalSearch = LikePatterns.escape(search);
         LambdaQueryWrapper<RmqGroup> query = new LambdaQueryWrapper<RmqGroup>()
                 .and(instanceId != null, scope -> {
                     scope.eq(RmqGroup::getInstanceId, normalizeMetadataScope(instanceId));
@@ -251,7 +283,7 @@ public class RocketMQMetadataProvider implements MetadataProvider {
                     }
                 })
                 .eq(StringUtils.hasText(clusterId), RmqGroup::getClusterId, clusterId)
-                .like(StringUtils.hasText(search), RmqGroup::getName, search)
+                .like(StringUtils.hasText(search), RmqGroup::getName, literalSearch)
                 .orderByAsc(RmqGroup::getName);
 
         List<ConsumerGroupVO> result = new ArrayList<>();
@@ -265,8 +297,20 @@ public class RocketMQMetadataProvider implements MetadataProvider {
     @Override
     public PageResult<ConsumerGroupVO> listConsumerGroupsPage(String instanceId, String clusterId,
             String search, int page, int pageSize) {
+        return listConsumerGroupsPage(instanceId, clusterId, search, null, page, pageSize);
+    }
+
+    @Override
+    public PageResult<ConsumerGroupVO> listConsumerGroupsPage(String instanceId, String clusterId,
+            String search, String subscriptionMode, int page, int pageSize) {
         String configuredCluster = StringUtils.hasText(instanceId)
                 ? runtimeAdminClientResolver.configuredClusterName(instanceId) : null;
+        String literalSearch = LikePatterns.escape(search);
+        // message_model stores the subscription mode ("Push"/"Pop"); blank and "ALL" mean no
+        // restriction, so the count and the page both describe the filtered result set.
+        boolean modeRestricted = StringUtils.hasText(subscriptionMode)
+                && !"ALL".equals(subscriptionMode);
+        boolean popOnly = modeRestricted && SubscriptionMode.Pop.name().equalsIgnoreCase(subscriptionMode);
         LambdaQueryWrapper<RmqGroup> query = new LambdaQueryWrapper<RmqGroup>()
                 .and(instanceId != null, scope -> {
                     scope.eq(RmqGroup::getInstanceId, normalizeMetadataScope(instanceId));
@@ -277,7 +321,19 @@ public class RocketMQMetadataProvider implements MetadataProvider {
                     }
                 })
                 .eq(StringUtils.hasText(clusterId), RmqGroup::getClusterId, clusterId)
-                .like(StringUtils.hasText(search), RmqGroup::getName, search)
+                .like(StringUtils.hasText(search), RmqGroup::getName, literalSearch)
+                .and(modeRestricted, scope -> {
+                    if (popOnly) {
+                        scope.eq(RmqGroup::getMessageModel, SubscriptionMode.Pop.name());
+                    } else {
+                        // parseSubscriptionMode answers Push for every value that is not Pop — a
+                        // null, a blank, or a legacy "CLUSTERING" — so the Push filter has to match
+                        // that same set. message_model = 'Push' would drop exactly the rows the
+                        // list shows as Push, and the page total would disagree with the page.
+                        scope.isNull(RmqGroup::getMessageModel)
+                                .or().ne(RmqGroup::getMessageModel, SubscriptionMode.Pop.name());
+                    }
+                })
                 .orderByAsc(RmqGroup::getName, RmqGroup::getId);
         Page<RmqGroup> result = groupMapper.selectPage(new Page<>(page, pageSize), query);
         List<ConsumerGroupVO> groups = result.getRecords().stream()
@@ -289,6 +345,18 @@ public class RocketMQMetadataProvider implements MetadataProvider {
 
     private static final int ONLINE_ENRICHMENT_THREADS = 8;
     private static final long ONLINE_ENRICHMENT_TIMEOUT_SECONDS = 3;
+
+    private record GroupLiveSnapshot(List<ConsumerInstanceVO> instances, int onlineInstances,
+            boolean consumeStatsAvailable, long totalLag, int delaySeconds,
+            boolean consumptionTimestampAvailable) {
+        private static GroupLiveSnapshot empty() {
+            // The snapshot every group starts from. It is also what is applied when the batch
+            // deadline cancels the future before it runs, so the online count must stay the
+            // documented -1 "inventory unavailable" sentinel (see ConsumerGroupVO) instead of a
+            // fabricated 0 that reads as "no clients online". Workers overwrite it with real data.
+            return new GroupLiveSnapshot(List.of(), -1, false, 0L, 0, false);
+        }
+    }
 
     private final ExecutorService onlineEnrichmentExecutor = Executors.newFixedThreadPool(
             ONLINE_ENRICHMENT_THREADS, runnable -> {
@@ -326,52 +394,71 @@ public class RocketMQMetadataProvider implements MetadataProvider {
             return;
         }
         List<Future<?>> futures = new ArrayList<>(groups.size());
+        List<AtomicReference<GroupLiveSnapshot>> snapshots = new ArrayList<>(groups.size());
         for (ConsumerGroupVO vo : groups) {
-            futures.add(onlineEnrichmentExecutor.submit(() -> enrichGroupLiveStats(instanceId, vo)));
+            String groupName = vo.getName();
+            AtomicReference<GroupLiveSnapshot> snapshot = new AtomicReference<>(GroupLiveSnapshot.empty());
+            snapshots.add(snapshot);
+            futures.add(onlineEnrichmentExecutor.submit(() -> enrichGroupLiveStats(instanceId, groupName, snapshot)));
         }
         // One absolute deadline for the whole batch (the InstanceResourceCountRunner
         // precedent): a hanging broker must not multiply the wait by the number of
         // groups, so each future only gets the time the batch has left.
         long startedNanos = System.nanoTime();
         long timeoutNanos = TimeUnit.SECONDS.toNanos(ONLINE_ENRICHMENT_TIMEOUT_SECONDS);
-        for (Future<?> future : futures) {
-            long remainingNanos = timeoutNanos - (System.nanoTime() - startedNanos);
-            try {
-                if (remainingNanos <= 0) {
-                    throw new TimeoutException("enrichment batch deadline reached");
+        try {
+            for (Future<?> future : futures) {
+                long remainingNanos = timeoutNanos - (System.nanoTime() - startedNanos);
+                try {
+                    if (remainingNanos <= 0) {
+                        throw new TimeoutException("enrichment batch deadline reached");
+                    }
+                    future.get(remainingNanos, TimeUnit.NANOSECONDS);
+                } catch (TimeoutException e) {
+                    future.cancel(true);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (ExecutionException e) {
+                    // leave the stats at the last completed phase
                 }
-                future.get(remainingNanos, TimeUnit.NANOSECONDS);
-            } catch (TimeoutException e) {
-                future.cancel(true);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            } catch (ExecutionException e) {
-                // leave the stats at zero
+            }
+        } finally {
+            // A canceled broker call may continue, but it can only update its private snapshot.
+            for (int index = 0; index < groups.size(); index++) {
+                GroupLiveSnapshot liveStats = snapshots.get(index).get();
+                ConsumerGroupVO vo = groups.get(index);
+                vo.setInstances(liveStats.instances());
+                vo.setOnlineInstances(liveStats.onlineInstances());
+                vo.setConsumeStatsAvailable(liveStats.consumeStatsAvailable());
+                vo.setTotalLag(liveStats.totalLag());
+                vo.setDelaySeconds(liveStats.delaySeconds());
+                vo.setConsumptionTimestampAvailable(liveStats.consumptionTimestampAvailable());
             }
         }
     }
 
-    private void enrichGroupLiveStats(String instanceId, ConsumerGroupVO vo) {
+    private void enrichGroupLiveStats(String instanceId, String groupName,
+            AtomicReference<GroupLiveSnapshot> snapshot) {
         // The detail modal reuses the listed group as-is, so the online instance list has to be
         // filled here too; both fields come from the same connection set to stay consistent.
         ProxyConsumerResolver.ConsumerConnectionResolution connection =
-                resolveConsumerConnection(instanceId, vo.getName());
+                resolveConsumerConnection(instanceId, groupName);
         List<ConsumerInstanceVO> instances = ConsumerConnections.toInstances(connection.connection());
-        vo.setInstances(instances);
-        vo.setOnlineInstances(connection.available() ? instances.size() : -1);
+        int onlineInstances = connection.available() ? instances.size() : -1;
+        snapshot.set(new GroupLiveSnapshot(instances, onlineInstances, false, 0L, 0, false));
         try {
             ConsumeStats stats;
             if (StringUtils.hasText(instanceId)) {
                 stats = runtimeAdminClientResolver.execute(instanceId,
-                        admin -> admin.examineConsumeStats(vo.getName()));
+                        admin -> admin.examineConsumeStats(groupName));
             } else {
-                stats = adminExecute(admin -> admin.examineConsumeStats(vo.getName()));
+                stats = adminExecute(admin -> admin.examineConsumeStats(groupName));
             }
             if (stats == null) {
                 return;
             }
-            vo.setConsumeStatsAvailable(true);
+            snapshot.set(new GroupLiveSnapshot(instances, onlineInstances, true, 0L, 0, false));
             if (stats.getOffsetTable() == null || stats.getOffsetTable().isEmpty()) {
                 return;
             }
@@ -392,12 +479,17 @@ public class RocketMQMetadataProvider implements MetadataProvider {
                     newestConsumedTimestamp = lastTimestamp;
                 }
             }
-            vo.setTotalLag(lagUnknown ? ConsumerLagResolver.UNKNOWN : totalLag);
+            int delaySeconds = 0;
+            boolean timestampAvailable = false;
             if (newestConsumedTimestamp > 0) {
-                long delaySeconds = (System.currentTimeMillis() - newestConsumedTimestamp) / 1000;
-                vo.setDelaySeconds((int) Math.max(delaySeconds, 0));
-                vo.setConsumptionTimestampAvailable(true);
+                // An old last-message timestamp measures inactivity once every queue is caught up.
+                long elapsedSeconds = !lagUnknown && totalLag == 0 ? 0
+                        : (System.currentTimeMillis() - newestConsumedTimestamp) / 1000;
+                delaySeconds = (int) Math.max(elapsedSeconds, 0);
+                timestampAvailable = true;
             }
+            snapshot.set(new GroupLiveSnapshot(instances, onlineInstances, true,
+                    lagUnknown ? ConsumerLagResolver.UNKNOWN : totalLag, delaySeconds, timestampAvailable));
         } catch (Exception e) {
             // No consume stats (e.g. POP-only group without an offset table): keep zeros.
         }
@@ -471,7 +563,12 @@ public class RocketMQMetadataProvider implements MetadataProvider {
 
             List<BrokerRouteVO> routes = new ArrayList<>();
             if (routeData.getQueueDatas() != null) {
-                for (QueueData qd : routeData.getQueueDatas()) {
+                // The route rows come straight off the broker's table walk; order them by
+                // broker name so the route table agrees with the queue stats view on the same screen.
+                List<QueueData> orderedQueueDatas = new ArrayList<>(routeData.getQueueDatas());
+                orderedQueueDatas.sort(Comparator.comparing(QueueData::getBrokerName,
+                        Comparator.nullsLast(Comparator.naturalOrder())));
+                for (QueueData qd : orderedQueueDatas) {
                     BrokerData bd = brokerDataMap.get(qd.getBrokerName());
                     Map<Long, String> brokerAddrs = orderedBrokerAddrs(bd);
                     String masterAddr = brokerAddrs.get(MixAll.MASTER_ID);
@@ -684,10 +781,11 @@ public class RocketMQMetadataProvider implements MetadataProvider {
                         .build());
             }
 
-            progress.sort((a, b) -> {
-                int cmp = a.getBroker().compareToIgnoreCase(b.getBroker());
-                return cmp != 0 ? cmp : Integer.compare(a.getQueueId(), b.getQueueId());
-            });
+            progress.sort(Comparator.comparing(QueueProgressVO::getBroker, String.CASE_INSENSITIVE_ORDER)
+                    .thenComparing(QueueProgressVO::getBroker)
+                    .thenComparing(QueueProgressVO::getTopic, String.CASE_INSENSITIVE_ORDER)
+                    .thenComparing(QueueProgressVO::getTopic)
+                    .thenComparingInt(QueueProgressVO::getQueueId));
             return progress;
         } catch (Exception e) {
             if (isGroupNotOnline(e)) {

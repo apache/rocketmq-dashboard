@@ -18,6 +18,7 @@ package org.apache.rocketmq.studio.instance.dlq;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletRequest;
 import org.apache.rocketmq.studio.common.domain.PageResult;
 import org.apache.rocketmq.studio.common.domain.Result;
 import org.apache.rocketmq.studio.common.exception.BusinessException;
@@ -52,6 +53,8 @@ public class DLQController {
     private static final String HEADER_EXPORT_TRUNCATED = DlqExportHeaders.TRUNCATED;
     private static final String HEADER_EXPORT_FAILED_QUEUES = DlqExportHeaders.FAILED_QUEUES;
     private static final String HEADER_EXPORT_LIMIT = DlqExportHeaders.LIMIT;
+    private static final String HEADER_EXPORT_ROWS = DlqExportHeaders.EXPORTED_ROWS;
+    private static final String HEADER_EXPORT_SELECTED_ROWS = DlqExportHeaders.SELECTED_ROWS;
     private static final String EXCEL_MEDIA_TYPE =
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
     private static final int MAX_SELECTED_MESSAGES = 100;
@@ -102,7 +105,15 @@ public class DLQController {
                                                  @RequestParam(required = false) Long endTime,
                                                  @Size(max = MAX_SELECTED_MESSAGES,
                                                          message = "At most 100 msgIds are allowed per export")
-                                                 @RequestParam(required = false) List<String> msgIds) {
+                                                 @RequestParam(required = false) List<String> msgIds,
+                                                 HttpServletRequest request) {
+        if (request.getParameterMap().keySet().stream()
+                .anyMatch(name -> name.startsWith("msgIds[") || name.startsWith("msgIds."))) {
+            throw new BusinessException(400, "Use repeated msgIds parameters without indexes");
+        }
+        if (request.getParameterMap().containsKey("msgIds") && (msgIds == null || msgIds.isEmpty())) {
+            throw new BusinessException(400, "msgIds must not be empty when provided");
+        }
         DLQExcelExportResultVO result = dlqService.exportExcel(instanceId, groupName, startTime, endTime, msgIds);
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION,
@@ -110,6 +121,8 @@ public class DLQController {
                 .header(HEADER_EXPORT_TRUNCATED, String.valueOf(result.isTruncated()))
                 .header(HEADER_EXPORT_FAILED_QUEUES, String.valueOf(result.getFailedQueueCount()))
                 .header(HEADER_EXPORT_LIMIT, String.valueOf(result.getLimit()))
+                .header(HEADER_EXPORT_ROWS, String.valueOf(result.getExportedRows()))
+                .header(HEADER_EXPORT_SELECTED_ROWS, String.valueOf(result.getSelectedRows()))
                 .contentType(MediaType.parseMediaType(EXCEL_MEDIA_TYPE))
                 .body(result.getData());
     }

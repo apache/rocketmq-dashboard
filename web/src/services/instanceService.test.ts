@@ -57,6 +57,18 @@ describe('instanceService mock instances', () => {
     expect(fresh[0]).not.toBe(instances[0]);
   });
 
+  it('matches the API count availability contract when counts are omitted', async () => {
+    dataModeMock.isMockMode.mockReturnValue(true);
+
+    const instances = await listInstances({ withCounts: false });
+
+    expect(instances[0]).toMatchObject({
+      topicCount: 0,
+      consumerGroupCount: 0,
+      resourceCountsAvailable: false,
+    });
+  });
+
   it('filters mock instances with the same type and search semantics as the API', async () => {
     const byType = await listInstances({ type: 'DIRECT' });
     expect(byType.map((instance) => instance.id)).toEqual([1, 2]);
@@ -105,6 +117,20 @@ describe('instanceService mock instances', () => {
     expect(storedUpdated?.remark).toBe('updated');
   });
 
+  it('rejects an existing instance name without changing the mock store', async () => {
+    const before = await listInstances();
+    const existing = before[0];
+
+    await expect(
+      createInstance({ name: existing.name, type: 'DIRECT', endpoint: '127.0.0.1:9876' }),
+    ).rejects.toThrow(`Instance name already exists: ${existing.name}`);
+    await expect(
+      createInstance({ name: `  ${existing.name}  `, type: 'DIRECT', endpoint: '127.0.0.1:9876' }),
+    ).rejects.toThrow(`Instance name already exists: ${existing.name}`);
+
+    expect(await listInstances()).toEqual(before);
+  });
+
   it('rejects deleting missing mock instances', async () => {
     const before = await listInstances();
 
@@ -113,6 +139,34 @@ describe('instanceService mock instances', () => {
     );
 
     await expect(listInstances()).resolves.toEqual(before);
+  });
+
+  it('rejects the blank name and endpoint the API requires', async () => {
+    // The registration dialog's `required` rules do not reject whitespace, so both fields can
+    // arrive blank; InstanceService.createApacheInstance answers 400 for them (requireInstanceName
+    // -> "InstanceVO name is required", requireValidEndpoint -> "InstanceVO endpoint is required").
+    const before = await listInstances();
+
+    await expect(
+      createInstance({ name: '   ', type: 'DIRECT', endpoint: '10.0.1.90:9876' }),
+    ).rejects.toThrow('InstanceVO name is required');
+    await expect(
+      createInstance({ name: 'mock-blank-endpoint', type: 'DIRECT', endpoint: '  ' }),
+    ).rejects.toThrow('InstanceVO endpoint is required');
+
+    await expect(listInstances()).resolves.toEqual(before);
+  });
+
+  it('stores the trimmed name and endpoint the API stores', async () => {
+    const created = await createInstance({
+      name: '  mock-trimmed-create  ',
+      type: 'DIRECT',
+      endpoint: '  10.0.1.91:9876  ',
+      remark: 'trimmed',
+    });
+
+    expect(created.name).toBe('mock-trimmed-create');
+    expect(created.endpoint).toBe('10.0.1.91:9876');
   });
 
   it('returns provider-specific mock capabilities without sharing mutable arrays', async () => {
@@ -258,6 +312,62 @@ describe('instanceService dedupe invalidation after mutations', () => {
     );
     return holder as { resolve: (value: Instance[]) => void };
   }
+
+  it.each(['success', 'failure'] as const)(
+    'keepsThePostMutationRequestSharedWhenAnOlderReadSettlesTest (%s)',
+    async (outcome) => {
+      let resolveOld!: (value: Instance[]) => void;
+      let rejectOld!: (error: Error) => void;
+      let resolveFresh!: (value: Instance[]) => void;
+      const old = new Promise<Instance[]>((resolve, reject) => {
+        resolveOld = resolve;
+        rejectOld = reject;
+      });
+      const fresh = new Promise<Instance[]>((resolve) => {
+        resolveFresh = resolve;
+      });
+      const expected = [instanceFixture('kept', 'updated')];
+      instanceApiMock.listInstances
+        .mockReturnValueOnce(old)
+        .mockReturnValueOnce(fresh)
+        .mockResolvedValue(expected);
+      const first = listInstances().catch((error: unknown) => error);
+      await updateInstance({ instanceId: 'kept', remark: 'updated' });
+      const second = listInstances();
+      if (outcome === 'success') resolveOld([instanceFixture('kept', 'old')]);
+      else rejectOld(new Error('obsolete read failed'));
+      await first;
+      const third = listInstances();
+      // Settle all callers before asserting so a failing regression leaves no pending entries.
+      resolveFresh(expected);
+      const [secondResult, thirdResult] = await Promise.all([second, third]);
+      expect(instanceApiMock.listInstances).toHaveBeenCalledTimes(2);
+      expect(secondResult).toEqual(expected);
+      expect(thirdResult).toEqual(expected);
+      expect(secondResult).not.toBe(thirdResult);
+      expect(secondResult[0]).not.toBe(thirdResult[0]);
+      secondResult[0].remark = 'caller-local change';
+      expect(thirdResult[0].remark).toBe('updated');
+      await listInstances();
+      expect(instanceApiMock.listInstances).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('retriesAfterTheCurrentSharedReadFailsTest', async () => {
+    let reject!: (error: Error) => void;
+    const pending = new Promise<Instance[]>((_resolve, fail) => {
+      reject = fail;
+    });
+    instanceApiMock.listInstances.mockReturnValueOnce(pending).mockResolvedValue([]);
+    const first = listInstances();
+    const second = listInstances();
+    const settled = Promise.allSettled([first, second]);
+    reject(new Error('current read failed'));
+    expect((await settled).map((result) => result.status)).toEqual(['rejected', 'rejected']);
+    expect(instanceApiMock.listInstances).toHaveBeenCalledTimes(1);
+    await expect(listInstances()).resolves.toEqual([]);
+    expect(instanceApiMock.listInstances).toHaveBeenCalledTimes(2);
+  });
 
   it('does not serve the pre-create snapshot to a list request issued after createInstance', async () => {
     const before = [instanceFixture('kept')];

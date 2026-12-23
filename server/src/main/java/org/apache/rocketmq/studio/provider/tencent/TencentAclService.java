@@ -37,6 +37,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Maps Tencent Cloud TDMQ RocketMQ 5.x role management (DescribeRoleList / CreateRole /
@@ -114,8 +115,13 @@ public class TencentAclService {
                         && !Boolean.TRUE.equals(role.getPermWrite())) {
                     continue;
                 }
-                if (requestedPrincipal != null
-                        && !requestedPrincipal.equals(role.getRoleName())) {
+                // The console's principal box is a search field (the acl.searchPrincipal label),
+                // and the sibling filters in this feature match substrings: the resource filter
+                // uses containsIgnoreCase and the Apache path filters the principal with SQL LIKE.
+                // An exact comparison made every partial principal return an empty page.
+                if (StringUtils.hasText(requestedPrincipal)
+                        && !role.getRoleName().toLowerCase(Locale.ROOT)
+                                .contains(requestedPrincipal.toLowerCase(Locale.ROOT))) {
                     continue;
                 }
                 rules.add(toRule(role));
@@ -309,6 +315,16 @@ public class TencentAclService {
         if (!isOptionalValue(rule.getDecision(), DECISION)) {
             throw new BusinessException(400,
                     "Tencent Cloud roles only support ALLOW ACL rules");
+        }
+        if (rule.getActions() == null || rule.getActions().isEmpty()) {
+            throw new BusinessException(400, "Tencent Cloud ACL rules require at least one action");
+        }
+        for (String action : rule.getActions()) {
+            if (!"PUB".equalsIgnoreCase(action) && !"SUB".equalsIgnoreCase(action)
+                    && !"ALL".equalsIgnoreCase(action)) {
+                throw new BusinessException(400,
+                        "Tencent Cloud ACL rules only support PUB, SUB or ALL actions");
+            }
         }
     }
 
