@@ -308,6 +308,48 @@ describe('useAgentRun', () => {
     expect(result.current.isStreaming).toBe(false);
   });
 
+  it('keepsThePendingUserBubbleWhenTheStreamFailsBeforeAdmissionTest', async () => {
+    const refetchTimeline = vi.fn().mockResolvedValue(undefined);
+    const { result } = render({ refetchTimeline });
+
+    let sent!: Promise<void>;
+    await act(async () => {
+      sent = result.current.send(7, { message: '这个问题还会在吗' });
+    });
+    expect(result.current.pendingUserMessage).toBe('这个问题还会在吗');
+
+    // The stream dies before any frame (e.g. connection refused): the run was never admitted,
+    // so the refetched transcript has no user row and the question must stay on screen.
+    await act(async () => {
+      openedStreams[0].fail(new Error('connection refused'));
+      await flushFrame();
+      await sent;
+    });
+
+    expect(refetchTimeline).toHaveBeenCalledTimes(1);
+    expect(result.current.pendingUserMessage).toBe('这个问题还会在吗');
+  });
+
+  it('clearsThePendingUserBubbleWhenTheRunWasAdmittedBeforeTheStreamFailedTest', async () => {
+    const refetchTimeline = vi.fn().mockResolvedValue(undefined);
+    const { result } = render({ refetchTimeline });
+
+    let sent!: Promise<void>;
+    await act(async () => {
+      sent = result.current.send(7, { message: '已入废的问题' });
+    });
+    await act(async () => {
+      openedStreams[0].emit(runStarted());
+      openedStreams[0].fail(new Error('stream broken mid-run'));
+      await flushFrame();
+      await sent;
+    });
+
+    // Admission happened, so the refetched transcript carries the persisted user row: the
+    // optimistic twin must go instead of painting the question twice.
+    expect(result.current.pendingUserMessage).toBeNull();
+  });
+
   it('clearsTheStoppingStateWhenTheStreamDiesWithoutTerminalFramesTest', async () => {
     const refetchTimeline = vi.fn().mockRejectedValue(new Error('timeline unavailable'));
     const { result } = render({ refetchTimeline });
@@ -393,6 +435,50 @@ describe('useAgentRun', () => {
     expect(result.current.stopRequested).toBe(false);
     expect(result.current.canStop).toBe(false);
   });
+
+  it.each(['terminal frame', 'closed stream', 'failed stream'] as const)(
+    'ignoresAStopRejectionAfterTheOwnedRunEndsTest (%s)',
+    async (ending) => {
+      const pendingStop = deferred<Awaited<ReturnType<typeof stopRun>>>();
+      vi.mocked(stopRun).mockReturnValue(pendingStop.promise);
+      const onError = vi.fn();
+      const { result } = render({ onError });
+      let sent!: Promise<void>;
+      let stopped!: Promise<void>;
+      await act(async () => {
+        sent = result.current.send(7, { message: 'hi' });
+        openedStreams[0].emit(runStarted());
+        stopped = result.current.stop();
+      });
+      await act(async () => {
+        if (ending === 'terminal frame') openedStreams[0].emit(runFinished());
+        else {
+          if (ending === 'failed stream') openedStreams[0].fail(new Error('stream failed'));
+          else openedStreams[0].finish();
+          await sent;
+        }
+      });
+      const previousError = result.current.error;
+      const previousErrorCalls = onError.mock.calls.length;
+      await act(async () => {
+        pendingStop.reject(new Error('late stop failed'));
+        await stopped;
+      });
+      expect(result.current.error).toBe(previousError);
+      expect(onError).toHaveBeenCalledTimes(previousErrorCalls);
+      // Asserted while the stream is still open in the `terminal frame` case: swallowing the
+      // rejection must leave the button back on `stop`, not stuck on `stopping`.
+      expect(result.current.stopRequested).toBe(false);
+      if (ending === 'terminal frame') {
+        expect(result.current.lastStatus).toBe('COMPLETED');
+        await act(async () => {
+          openedStreams[0].finish();
+          await sent;
+        });
+      }
+      expect(result.current.stopRequested).toBe(false);
+    },
+  );
 
   it('reportsAStaleStopRejectionAndLeavesTheStreamOpenTest', async () => {
     const onError = vi.fn();

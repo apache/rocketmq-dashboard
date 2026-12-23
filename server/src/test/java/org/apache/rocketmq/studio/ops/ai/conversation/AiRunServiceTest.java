@@ -25,6 +25,8 @@ import org.apache.rocketmq.studio.ops.ai.LlmConfigVO;
 import org.apache.rocketmq.studio.ops.ai.OpenAiCompatibleLlmClient;
 import org.apache.rocketmq.studio.ops.ai.conversation.agent.PromptEnhancer;
 import org.apache.rocketmq.studio.ops.ai.conversation.agent.RmqctlWorkspace;
+import org.apache.rocketmq.studio.ops.ai.conversation.event.AgentEvent;
+import org.apache.rocketmq.studio.ops.ai.conversation.event.AgentEventProjector;
 import org.apache.rocketmq.studio.ops.ai.conversation.event.LiveEvent;
 import org.apache.rocketmq.studio.ops.ai.conversation.event.RunStatus;
 import org.apache.rocketmq.studio.ops.ai.conversation.event.StopReason;
@@ -34,12 +36,18 @@ import org.apache.rocketmq.studio.persistence.entity.RmqAiRun;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -47,15 +55,22 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -153,6 +168,8 @@ class AiRunServiceTest {
     @Test
     void admissionShouldQueueTheRunWithASnapshotOfTheEngineAndModelTest() {
         provider.engineName = LlmConfigVO.ENGINE_QODER;
+        // The shape of a Qoder turn: the CLI's completion arrives as plain text and nothing else.
+        provider.emit(new AgentEvent.TextDelta("broker b1 is lagging"));
         service = serviceWith(AiRunTestSupport.directExecutor());
 
         service.sendMessage(CONVERSATION_ID, new AiRunService.RunRequest(
@@ -168,8 +185,12 @@ class AiRunServiceTest {
         // The worker picked the run up: QUEUED is a real state, not a label the row keeps.
         assertThat(runUpdates.get(0).getStatus()).isEqualTo(RunStatus.RUNNING.name());
         assertThat(runUpdates.get(0).getStartedAt()).isNotNull();
-        // ...and the run really did go on to execute and finish on the queued engine.
+        // ...and the run really did go on to execute and finish on the queued engine. Qoder's
+        // provider streams its completion as plain text and never reports a result frame, so a
+        // finished turn without one is a success; the no-result failure belongs to the engines whose
+        // stream carries a result frame.
         assertThat(lastRun().getStatus()).isEqualTo(RunStatus.COMPLETED.name());
+        assertThat(lastRun().getStopReason()).isNull();
         assertThat(emitters.get(0).timeoutMillis()).isEqualTo(AiRunExecutor.CLI_STREAM_TIMEOUT_MILLIS);
     }
 
@@ -202,6 +223,82 @@ class AiRunServiceTest {
         assertThat(runUpdates).isEmpty();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"activeLookup", "timelineSeed"})
+    void racingAdmissionMustKeepTheTurnClaimFromBeforeTheIdleCheckTest(String interleaving) {
+        ExecutorService deferred = mock(ExecutorService.class);
+        when(deferred.submit(any(Runnable.class)))
+                .thenAnswer(invocation -> new FutureTask<>(invocation.getArgument(0), null));
+        service = serviceWith(deferred);
+        when(runRepository.maxTurn(CONVERSATION_ID)).thenAnswer(invocation ->
+                runInserts.stream().mapToInt(RmqAiRun::getTurn).max().orElse(0));
+        AtomicBoolean firstQuery = new AtomicBoolean(true);
+        Runnable admitOtherRequest = () -> {
+            if (firstQuery.compareAndSet(true, false)) {
+                service.sendMessage(CONVERSATION_ID, AiRunService.RunRequest.of("winning request"));
+            }
+        };
+        when(eventRepository.maxSeq(CONVERSATION_ID)).thenAnswer(invocation -> {
+            if ("timelineSeed".equals(interleaving)) {
+                // Both requests already chose the same turn: the unique key is the backstop.
+                admitOtherRequest.run();
+            }
+            return inserted.stream().mapToInt(RmqAiEvent::getSeq).max().orElse(0);
+        });
+        when(runRepository.insert(any(RmqAiRun.class))).thenAnswer(invocation -> {
+            RmqAiRun run = invocation.getArgument(0);
+            // Model the existing database uniqueness constraint, not a stronger active-run lock.
+            if (runInserts.stream().anyMatch(existing -> existing.getTurn().equals(run.getTurn()))) {
+                throw new DuplicateKeyException("uk_ai_run_conversation_turn");
+            }
+            run.setId(RUN_ID + run.getTurn() - 1L);
+            runInserts.add(AiRunTestSupport.copyOf(run));
+            return run;
+        });
+        when(runRepository.findActiveByConversationId(CONVERSATION_ID)).thenAnswer(invocation -> {
+            Optional<RmqAiRun> snapshot = runInserts.stream().findFirst();
+            if ("activeLookup".equals(interleaving)) {
+                // Another request is admitted after this query saw no active run, before the
+                // delayed caller receives that result. Its worker stays queued throughout.
+                admitOtherRequest.run();
+            }
+            return snapshot;
+        });
+
+        Throwable refusal = catchThrowable(() -> service.sendMessage(CONVERSATION_ID,
+                AiRunService.RunRequest.of("delayed request")));
+
+        assertThat(runInserts).as("one active run despite both callers observing idle")
+                .hasSize(1);
+        assertThat(refusal).isInstanceOfSatisfying(BusinessException.class,
+                exception -> assertThat(exception.getCode()).isEqualTo(409));
+        assertThat(registry.liveRunIds()).containsExactly(RUN_ID);
+        assertThat(inserted).filteredOn(row -> "user".equals(row.getType()))
+                .hasSize(1)
+                .extracting(RmqAiEvent::getPayload)
+                .allSatisfy(payload -> assertThat(payload).contains("winning request"));
+        verify(deferred).submit(any(Runnable.class));
+    }
+
+    @Test
+    void admissionShouldRefuseAConfiguredModelTheRunColumnCannotStoreTest() {
+        // The per-request override is bounded by AiMessageDTO; the configured model is not, and the
+        // conversation row carries none, so the configured id is what the run would snapshot.
+        conversation.setModel(null);
+        when(llmConfigService.getConfig()).thenReturn(LlmConfigVO.builder()
+                .engine(LlmConfigVO.ENGINE_CLAUDE_CODE)
+                .model("m".repeat(129))
+                .enabled(true)
+                .build());
+
+        assertThatThrownBy(() -> service.sendMessage(CONVERSATION_ID, AiRunService.RunRequest.of("again")))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        exception -> assertThat(exception.getMessage()).contains("128"));
+        // Refused before admission: no run row and no user turn.
+        assertThat(runInserts).isEmpty();
+        assertThat(inserted).isEmpty();
+    }
+
     @Test
     void aConversationWithoutToolsShouldSaySoInItsTimelineTest() {
         when(workspace.prepare(anyLong(), any())).thenReturn(Optional.empty());
@@ -216,6 +313,20 @@ class AiRunServiceTest {
     }
 
     @Test
+    void aDegradedConversationShouldTellTheLiveStreamTooTest() {
+        when(workspace.prepare(anyLong(), any())).thenReturn(Optional.empty());
+
+        service.sendMessage(CONVERSATION_ID, AiRunService.RunRequest.of("hello"));
+
+        // Live and replayed must render alike: the notice is persisted as the run's first event, so
+        // the observer that is still attached has to hear it as well - not only whoever reloads
+        // after the fact.
+        assertThat(AiRunTestSupport.typesOf(inserted)).startsWith("user", "notice");
+        assertThat(emitters.get(0).eventCount("\"type\":\"notice\"")).isEqualTo(1);
+        assertThat(emitters.get(0).eventText()).contains(RmqctlWorkspace.DEGRADED_NOTICE_MESSAGE);
+    }
+
+    @Test
     void aConversationWithNoInstanceShouldSayItIsUnboundRatherThanDegradedTest() {
         conversation.setInstanceId(null);
         when(workspace.prepare(anyLong(), any())).thenReturn(Optional.empty());
@@ -223,6 +334,43 @@ class AiRunServiceTest {
         service.sendMessage(CONVERSATION_ID, AiRunService.RunRequest.of("hello"));
 
         assertThat(inserted.get(1).getPayload()).contains(RmqctlWorkspace.UNBOUND_NOTICE_MESSAGE);
+    }
+
+    @Test
+    void resumeFalseShouldKeepAnHttpTurnIndependentOfPriorHistoryTest() {
+        when(eventRepository.maxSeq(CONVERSATION_ID)).thenReturn(10);
+        when(llmClient.supports(any())).thenReturn(true);
+        service.sendMessage(CONVERSATION_ID, new AiRunService.RunRequest(
+                "fresh question", null, LlmConfigVO.ENGINE_HTTP, null, false, false));
+
+        verify(eventRepository, never()).findRecentBeforeSeq(anyLong(), anyInt(), anyInt());
+        verify(llmClient).streamConversation(any(), org.mockito.ArgumentMatchers.eq(List.of()),
+                org.mockito.ArgumentMatchers.eq("fresh question"), any(), any());
+        assertThat(runUpdates.get(runUpdates.size() - 1).getStatus())
+                .isEqualTo(RunStatus.COMPLETED.name());
+    }
+
+    @Test
+    void anHttpTurnShouldNotPrepareAnAgentWorkspaceItCannotUseTest() {
+        when(llmClient.supports(any())).thenReturn(true);
+        doAnswer(invocation -> {
+            Consumer<String> tokens = invocation.getArgument(4);
+            tokens.accept("pong");
+            return null;
+        }).when(llmClient).streamConversation(any(), any(), any(), any(), any());
+        when(workspace.prepare(anyLong(), any()))
+                .thenThrow(new BusinessException(500, "the workspace directory is unusable"));
+
+        service.sendMessage(CONVERSATION_ID, new AiRunService.RunRequest(
+                "hello", null, LlmConfigVO.ENGINE_HTTP, null, false, null));
+
+        // A completion turn has no agent CLI, so it never reads the workspace: a broken tools
+        // configuration must not fail it, and an unbound conversation must not be warned about
+        // tools this engine never had.
+        verify(workspace, never()).prepare(anyLong(), any());
+        assertThat(AiRunTestSupport.typesOf(inserted)).containsExactly("user", "text", "run_status");
+        assertThat(runUpdates.get(runUpdates.size() - 1).getStatus())
+                .isEqualTo(RunStatus.COMPLETED.name());
     }
 
     @Test
@@ -287,9 +435,47 @@ class AiRunServiceTest {
         // 409 the stranded-QUEUED row produced for up to a day.
         org.mockito.Mockito.reset(workspace);
         when(workspace.prepare(anyLong(), any())).thenReturn(Optional.of(preparation()));
+        // Script a success frame so the recovered run completes: an unscripted stub stream now
+        // ends with the no-result failure, and this turn is meant to be a healthy one.
+        provider.emit(new AgentEvent.ResultMeta("session-2", 10L, 3, 4,
+                AgentEventProjector.SUCCESS_SUBTYPE));
         service.sendMessage(CONVERSATION_ID, AiRunService.RunRequest.of("second try"));
         assertThat(runInserts).hasSize(2);
         assertThat(lastRun().getStatus()).isEqualTo(RunStatus.COMPLETED.name());
+    }
+
+    @Test
+    void aStreamThatEndsWithoutAResultFrameMustNotCompleteTheRunTest() {
+        // The stub streams no frames at all: the agent stream closes without a result frame, so
+        // nothing was projected and nothing errored with a frame of its own — the provider process
+        // simply went away mid-turn. Reporting COMPLETED would present a turn with no answer as a
+        // successful one. HTTP completion turns never carry a result frame and are deliberately
+        // excluded from this in decide().
+        service.sendMessage(CONVERSATION_ID, AiRunService.RunRequest.of("anybody home"));
+
+        assertThat(lastRun().getStatus()).isEqualTo(RunStatus.FAILED.name());
+        assertThat(lastRun().getStopReason()).isEqualTo(StopReason.PROVIDER_ERROR.name());
+        assertThat(lastRun().getErrorCode()).isEqualTo(AiRunExecutor.ERROR_CODE_NO_RESULT);
+        assertThat(registry.isLive(RUN_ID)).isFalse();
+    }
+
+    @Test
+    void aTextOnlyEngineTurnMustCompleteWithoutAResultFrameTest() {
+        // The other half of the no-result branch: it is scoped to the engines whose agent stream
+        // carries a result frame. Qoder is not one of them — its provider streams the completion as
+        // plain text (the default AgentProvider.streamEvents adapter) and nothing in the qoder path
+        // ever emits a ResultMeta — so a finished Qoder turn has no frame to end with. Failing it
+        // would report every successful Qoder answer as a provider error.
+        provider.engineName = LlmConfigVO.ENGINE_QODER;
+        provider.emit(new AgentEvent.TextDelta("group G is 1200 messages behind"));
+        service = serviceWith(AiRunTestSupport.directExecutor());
+
+        service.sendMessage(CONVERSATION_ID,
+                new AiRunService.RunRequest("what is lagging", null, LlmConfigVO.ENGINE_QODER, null, false, null));
+
+        assertThat(lastRun().getStatus()).isEqualTo(RunStatus.COMPLETED.name());
+        assertThat(lastRun().getStopReason()).isNull();
+        assertThat(lastRun().getErrorCode()).isNull();
     }
 
     @Test
@@ -320,12 +506,14 @@ class AiRunServiceTest {
             service.sendMessage(CONVERSATION_ID, AiRunService.RunRequest.of("a long answer"));
             assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(registry.isLive(RUN_ID)).isTrue();
+            // Capture the handle before stopping: stop() cancels the worker, and the worker's own
+            // finalisation removes the registration, so looking it up again afterwards races with
+            // that cleanup and is legitimately empty on a loaded machine.
+            AgentRunHandle handle = registry.handle(RUN_ID).orElseThrow();
 
             RmqAiRun stopped = service.stop(RUN_ID);
 
-            assertThat(registry.handle(RUN_ID))
-                    .get()
-                    .satisfies(handle -> assertThat(handle.abortReason()).contains(AbortReason.USER_STOP));
+            assertThat(handle.abortReason()).contains(AbortReason.USER_STOP);
             release.countDown();
             assertThat(stopped.getId()).isEqualTo(RUN_ID);
             assertThat(awaitRunStatus(RunStatus.STOPPED, Duration.ofSeconds(5))).isTrue();
@@ -351,12 +539,35 @@ class AiRunServiceTest {
     }
 
     @Test
-    void reportSpeedShouldTouchOnlyTheSpeedColumnTest() {
+    void secondStopOfAnAbortingRunShouldNotWriteItsOwnTerminalStateTest() {
+        RmqAiRun running = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 1, RunStatus.RUNNING);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(running));
+        when(runRepository.findActiveByConversationId(CONVERSATION_ID))
+                .thenReturn(Optional.of(running));
+        // A worker in this process owns the run and is already aborting, which is exactly what
+        // registry.stop() reports as false - the same value it returns for a run nobody owns here.
+        AgentRunHandle handle = new AgentRunHandle(RUN_ID, Duration.ofSeconds(3));
+        registry.register(RUN_ID, handle);
+        assertThat(handle.requestStop(AbortReason.USER_STOP)).isTrue();
+
+        service.stop(RUN_ID);
+
+        // The worker writes the terminal state itself; a fabricated one here would append a second
+        // terminal row and close the observers mid-flush.
+        assertThat(runUpdates).isEmpty();
+        assertThat(inserted).isEmpty();
+    }
+
+    @Test
+    void reportSpeedShouldStampGmtModifiedWithoutTouchingFinalizeColumnsTest() {
         // The client reports the speed as its stream closes, which also happens mid-run when the
         // connection drops while the run keeps executing. A full-row write read before the worker
         // finalises would race finalizeRun's terminal update and write the stale RUNNING state back
         // over it, resurrecting the run as active and locking the conversation with 409s until the
-        // orphan sweep reaps the row. The update must therefore carry only the id and the speed.
+        // orphan sweep reaps the row. The update must therefore carry only the id, the speed and
+        // the bookkeeping timestamp, stamped from the service clock — an unstamped partial update
+        // lets the DDL's ON UPDATE CURRENT_TIMESTAMP rewrite gmt_modified in the database session's
+        // timezone, which is not the clock the orphan cutoff is compared against.
         RmqAiRun running = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 1, RunStatus.RUNNING);
         when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(running));
 
@@ -374,7 +585,7 @@ class AiRunServiceTest {
         assertThat(update.getEndSeq()).isNull();
         assertThat(update.getInputTokens()).isNull();
         assertThat(update.getOutputTokens()).isNull();
-        assertThat(update.getGmtModified()).isNull();
+        assertThat(update.getGmtModified()).isEqualTo(LocalDateTime.parse("2026-09-18T10:00:00"));
     }
 
     @Test
@@ -395,6 +606,26 @@ class AiRunServiceTest {
         // the answer the user is watching now is the one unrecoverable mistake available here.
         assertThat(currentHandle.isStopRequested()).isFalse();
         assertThat(runUpdates).isEmpty();
+    }
+
+    @Test
+    void aStopThatLosesTheFinalisationRaceMustNotWriteASecondTerminalTest() {
+        // The run row is read once at the top of stop(); the worker can finalise between that read
+        // and the registry lookup, whose empty result then looks like "nobody owns this run".
+        // Writing the terminal state on that stale read would duplicate the run_status event and
+        // flip a run the user watched complete to STOPPED, so the row is re-read first.
+        RmqAiRun running = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 1, RunStatus.RUNNING);
+        RmqAiRun finished = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 1, RunStatus.COMPLETED);
+        when(runRepository.findById(RUN_ID))
+                .thenReturn(Optional.of(running))
+                .thenReturn(Optional.of(finished));
+        when(runRepository.findActiveByConversationId(CONVERSATION_ID)).thenReturn(Optional.of(running));
+
+        RmqAiRun stopped = service.stop(RUN_ID);
+
+        assertThat(stopped.getStatus()).isEqualTo(RunStatus.COMPLETED.name());
+        assertThat(runUpdates).isEmpty();
+        assertThat(inserted).isEmpty();
     }
 
     @Test
@@ -438,7 +669,7 @@ class AiRunServiceTest {
         AiRunExecutor.RunContext context = new AiRunExecutor.RunContext(conversation,
                 AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 1, RunStatus.RUNNING), sink,
                 new AgentRunHandle(RUN_ID, Duration.ofMillis(1)), null, provider.engine(), "hello",
-                null, false, Duration.ofSeconds(300), null);
+                null, false, Duration.ofSeconds(300), null, true);
 
         // A stop, a provider failure, the worker's own safety net and a shutdown drain can all reach
         // finalisation for the same run; the compareAndSet is what makes exactly one of them write.
@@ -468,8 +699,232 @@ class AiRunServiceTest {
         // reduce to the same transcript.
         assertThat(text).contains("\"type\":\"text_delta\"").contains("group A is 4000 behind");
         assertThat(text).contains("\"type\":\"run_finished\"").contains("event:done");
+        assertThat(text).doesNotContain("\"durationMs\"");
         // The user's own turn has no live counterpart: the client renders it from what it sent.
         assertThat(text).doesNotContain("what is lagging");
+        assertThat(emitters.get(0).completed()).isTrue();
+    }
+
+    @Test
+    void attachShouldReplayOnlyTheRequestedFinishedRunTest() {
+        RmqAiRun finished = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 2, RunStatus.COMPLETED);
+        finished.setStartSeq(3);
+        finished.setEndSeq(4);
+        finished.setDurationMs(8123L);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(finished));
+        stubReplayRows(List.of(
+                eventForRun(10L, 1, 1, "text", "{\"type\":\"text\",\"text\":\"earlier answer\"}"),
+                eventForRun(10L, 1, 2, "run_status", "{\"type\":\"run_status\",\"status\":\"STOPPED\"}"),
+                eventForRun(RUN_ID, 2, 3, "text", "{\"type\":\"text\",\"text\":\"requested answer\"}"),
+                eventForRun(RUN_ID, 2, 4, "run_status", "{\"type\":\"run_status\",\"status\":\"COMPLETED\"}"),
+                eventForRun(12L, 3, 5, "text", "{\"type\":\"text\",\"text\":\"later answer\"}"),
+                eventForRun(12L, 3, 6, "run_status", "{\"type\":\"run_status\",\"status\":\"FAILED\"}")));
+
+        service.attach(RUN_ID, 0);
+
+        assertThat(emitters.get(0).eventText())
+                .containsOnlyOnce("\"type\":\"run_finished\"")
+                .contains("requested answer", "\"runId\":" + RUN_ID,
+                        "\"status\":\"COMPLETED\"", "\"durationMs\":8123")
+                .doesNotContain("earlier answer", "later answer", "STOPPED", "FAILED");
+        assertThat(emitters.get(0).completed()).isTrue();
+    }
+
+    @Test
+    void anotherRunsTerminalMustNotSuppressTheReapedRunsTerminalTest() {
+        RmqAiRun reaped = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 2, RunStatus.FAILED);
+        reaped.setStartSeq(3);
+        reaped.setEndSeq(2);
+        reaped.setStopReason(StopReason.SERVER_RESTART.name());
+        reaped.setDurationMs(1234L);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(reaped));
+        stubReplayRows(List.of(
+                eventForRun(10L, 1, 1, "text", "{\"type\":\"text\",\"text\":\"earlier answer\"}"),
+                eventForRun(10L, 1, 2, "run_status", "{\"type\":\"run_status\",\"status\":\"COMPLETED\"}"),
+                eventForRun(RUN_ID, 2, 3, "text", "{\"type\":\"text\",\"text\":\"unfinished answer\"}")));
+
+        service.attach(RUN_ID, 0);
+
+        // A reaped run has no persisted terminal. Another run's terminal must not replace the
+        // synthetic FAILED frame with a COMPLETED frame mislabeled as the requested run.
+        assertThat(emitters.get(0).eventText())
+                .contains("\"status\":\"FAILED\"")
+                .containsOnlyOnce("\"type\":\"run_finished\"")
+                .contains("unfinished answer", "\"runId\":" + RUN_ID, "\"durationMs\":1234")
+                .doesNotContain("earlier answer", "COMPLETED");
+        assertThat(emitters.get(0).completed()).isTrue();
+    }
+
+    @Test
+    void attachToALiveRunMustNotReplayAnEarlierRunsTerminalTest() {
+        RmqAiRun active = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 2, RunStatus.RUNNING);
+        active.setStartSeq(3);
+        active.setEndSeq(2);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(active));
+        stubReplayRows(List.of(
+                eventForRun(10L, 1, 1, "text", "{\"type\":\"text\",\"text\":\"earlier answer\"}"),
+                eventForRun(10L, 1, 2, "run_status", "{\"type\":\"run_status\",\"status\":\"COMPLETED\"}"),
+                eventForRun(RUN_ID, 2, 3, "text", "{\"type\":\"text\",\"text\":\"current prefix\"}")));
+        registry.register(RUN_ID, new AgentRunHandle(RUN_ID, Duration.ofMillis(1)));
+
+        service.attach(RUN_ID, 0);
+        registry.publish(RUN_ID, 4L, new LiveEvent.TextDelta("current live suffix"));
+
+        assertThat(emitters.get(0).eventText())
+                .doesNotContain("\"type\":\"run_finished\"", "earlier answer", "event:done")
+                .contains("current prefix", "current live suffix");
+        assertThat(emitters.get(0).completed()).isFalse();
+    }
+
+    @Test
+    void earlierRunsMustNotConsumeTheRequestedRunsReplayBudgetTest() {
+        RmqAiRun finished = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 2, RunStatus.COMPLETED);
+        finished.setStartSeq(5001);
+        finished.setEndSeq(5002);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(finished));
+        List<RmqAiEvent> rows = new ArrayList<>();
+        for (int seq = 1; seq <= 5000; seq++) {
+            rows.add(eventForRun(10L, 1, seq, "text", "{\"type\":\"text\",\"text\":\"old row\"}"));
+        }
+        rows.add(eventForRun(RUN_ID, 2, 5001, "text",
+                "{\"type\":\"text\",\"text\":\"requested answer beyond old history\"}"));
+        rows.add(eventForRun(RUN_ID, 2, 5002, "run_status",
+                "{\"type\":\"run_status\",\"status\":\"COMPLETED\"}"));
+        stubReplayRows(rows);
+
+        service.attach(RUN_ID, 0);
+
+        assertThat(emitters.get(0).eventText())
+                .contains("requested answer beyond old history")
+                .containsOnlyOnce("\"type\":\"run_finished\"")
+                .doesNotContain("old row");
+        assertThat(emitters.get(0).completed()).isTrue();
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {"0", "NULL"}, nullValues = "NULL")
+    void attachShouldFilterRunOwnershipWithoutAStoredStartSeqTest(Integer startSeq) {
+        RmqAiRun finished = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 2, RunStatus.COMPLETED);
+        finished.setStartSeq(startSeq);
+        finished.setEndSeq(4);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(finished));
+        stubReplayRows(List.of(
+                eventForRun(10L, 1, 1, "text", "{\"type\":\"text\",\"text\":\"earlier answer\"}"),
+                eventForRun(10L, 1, 2, "run_status", "{\"type\":\"run_status\",\"status\":\"FAILED\"}"),
+                eventForRun(RUN_ID, 2, 3, "text", "{\"type\":\"text\",\"text\":\"requested answer\"}"),
+                eventForRun(RUN_ID, 2, 4, "run_status", "{\"type\":\"run_status\",\"status\":\"COMPLETED\"}")));
+
+        service.attach(RUN_ID, 0);
+
+        assertThat(emitters.get(0).eventText())
+                .contains("requested answer", "\"status\":\"COMPLETED\"")
+                .containsOnlyOnce("\"type\":\"run_finished\"")
+                .doesNotContain("earlier answer", "FAILED");
+        assertThat(emitters.get(0).completed()).isTrue();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"4", "8"})
+    void attachShouldNotRewindACursorAtOrBeyondTheRequestedRunEndTest(int after) {
+        RmqAiRun finished = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 2, RunStatus.COMPLETED);
+        finished.setStartSeq(3);
+        finished.setEndSeq(4);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(finished));
+        stubReplayRows(List.of(
+                eventForRun(RUN_ID, 2, 3, "text", "{\"type\":\"text\",\"text\":\"requested answer\"}"),
+                eventForRun(RUN_ID, 2, 4, "run_status", "{\"type\":\"run_status\",\"status\":\"COMPLETED\"}"),
+                eventForRun(12L, 3, 5, "text", "{\"type\":\"text\",\"text\":\"later answer\"}"),
+                eventForRun(12L, 3, 6, "run_status", "{\"type\":\"run_status\",\"status\":\"FAILED\"}")));
+
+        service.attach(RUN_ID, after);
+
+        verifyCursor(after);
+        assertThat(emitters.get(0).eventText())
+                .containsOnlyOnce("\"type\":\"run_finished\"")
+                .contains("\"status\":\"COMPLETED\"")
+                .doesNotContain("requested answer", "later answer", "FAILED");
+        assertThat(emitters.get(0).completed()).isTrue();
+    }
+
+    @Test
+    void attachShouldKeepUnreplayedLiveFramesWhenANewerRunAppearsBetweenPagesTest() {
+        // The loaded run snapshot is still RUNNING with the admission endSeq. A terminal row
+        // can fail to persist while its live frame is still published (AiEventSink's failure
+        // discipline). A later run may then reuse that unpersisted seq. Replaying its higher seqs
+        // must not mark the requested run's missing terminal as already seen.
+        RmqAiRun active = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 2, RunStatus.RUNNING);
+        active.setStartSeq(101);
+        active.setEndSeq(100);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(active));
+        registry.register(RUN_ID, new AgentRunHandle(RUN_ID, Duration.ofMillis(1)));
+        List<RmqAiEvent> firstPage = new ArrayList<>();
+        for (int seq = 101; seq <= 300; seq++) {
+            firstPage.add(eventForRun(RUN_ID, 2, seq, "text",
+                    "{\"type\":\"text\",\"text\":\"requested page\"}"));
+        }
+        when(eventRepository.findByConversationIdAfterSeq(CONVERSATION_ID, 100, 200))
+                .thenReturn(firstPage);
+        when(eventRepository.findByConversationIdAfterSeq(CONVERSATION_ID, 300, 200))
+                .thenAnswer(invocation -> {
+                    registry.publish(RUN_ID, 301L,
+                            new LiveEvent.RunFinished(RUN_ID, RunStatus.COMPLETED, 1234L));
+                    return List.of(
+                            eventForRun(12L, 3, 301, "user",
+                                    "{\"type\":\"user\",\"text\":\"later question\"}"),
+                            eventForRun(12L, 3, 302, "text",
+                                    "{\"type\":\"text\",\"text\":\"later answer\"}"),
+                            eventForRun(12L, 3, 303, "run_status",
+                                    "{\"type\":\"run_status\",\"status\":\"FAILED\"}"));
+                });
+
+        service.attach(RUN_ID, 100);
+
+        assertThat(emitters.get(0).eventText())
+                .contains("requested page", "\"status\":\"COMPLETED\"", "\"durationMs\":1234")
+                .containsOnlyOnce("\"type\":\"run_finished\"")
+                .doesNotContain("later answer", "FAILED");
+    }
+
+    @Test
+    void aFailingReplayReadMustCloseTheSessionItCreatedTest() {
+        // The emitter is only handed to a response when attach() returns; a failure in the replay
+        // read means it never gets there, so no transport callback can ever close the session. The
+        // service must close it itself, or the heartbeat it started keeps firing into a buffer
+        // nobody drains for the life of the process.
+        RmqAiRun active = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 1, RunStatus.RUNNING);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(active));
+        when(eventRepository.findByConversationIdAfterSeq(CONVERSATION_ID, 0, 200))
+                .thenThrow(new IllegalStateException("database unavailable"));
+
+        assertThatThrownBy(() -> service.attach(RUN_ID, 0))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThat(emitters.get(0).completed()).isTrue();
+    }
+
+    @Test
+    void attachShouldReplayTheWholeBacklogBeyondOnePageTest() {
+        // A run that kept writing while the client was away can hold more than one page of backlog
+        // (a page is 200 rows and a tool-heavy turn writes several rows per call). The replay has to
+        // page through all of it: stopping after the first page would strand the rows in between,
+        // whose live frames were published before this observer existed and whose rows lie beyond
+        // the cursor the client already holds.
+        RmqAiRun finished = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 1, RunStatus.COMPLETED);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(finished));
+        List<RmqAiEvent> firstPage = new ArrayList<>();
+        for (int seq = 1; seq <= 200; seq++) {
+            firstPage.add(event(seq, "text", "{\"type\":\"text\",\"text\":\"row " + seq + "\"}"));
+        }
+        when(eventRepository.findByConversationIdAfterSeq(CONVERSATION_ID, 0, 200)).thenReturn(firstPage);
+        when(eventRepository.findByConversationIdAfterSeq(CONVERSATION_ID, 200, 200)).thenReturn(List.of(
+                event(201, "text", "{\"type\":\"text\",\"text\":\"the last row\"}"),
+                event(202, "run_status", "{\"type\":\"run_status\",\"status\":\"COMPLETED\"}")));
+
+        service.attach(RUN_ID, 0);
+
+        String text = emitters.get(0).eventText();
+        assertThat(text).contains("row 1").contains("the last row");
+        assertThat(text).contains("\"type\":\"run_finished\"");
         assertThat(emitters.get(0).completed()).isTrue();
     }
 
@@ -490,6 +945,28 @@ class AiRunServiceTest {
         verifyCursor(2);
         String text = emitters.get(0).eventText();
         assertThat(text).contains("tail").contains("\"type\":\"run_finished\"").contains("FAILED");
+        assertThat(text).contains("\"durationMs\":1234");
+        assertThat(emitters.get(0).completed()).isTrue();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"COMPLETED,8123", "STOPPED,0", "FAILED,1234"})
+    void attachShouldReplayTheRecordedRunDurationTest(RunStatus status, long durationMs) {
+        RmqAiRun finished = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 1, status);
+        finished.setDurationMs(durationMs);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(finished));
+        when(eventRepository.findByConversationIdAfterSeq(CONVERSATION_ID, 2, 200))
+                .thenReturn(List.of(event(3, "run_status",
+                        "{\"type\":\"run_status\",\"status\":\"" + status.name() + "\"}")));
+
+        service.attach(RUN_ID, 2);
+
+        verifyCursor(2);
+        String text = emitters.get(0).eventText();
+        assertThat(text).containsOnlyOnce("\"type\":\"run_finished\"")
+                .contains("\"runId\":" + RUN_ID)
+                .contains("\"status\":\"" + status.name() + "\"")
+                .contains("\"durationMs\":" + durationMs);
         assertThat(emitters.get(0).completed()).isTrue();
     }
 
@@ -509,6 +986,30 @@ class AiRunServiceTest {
         registry.publish(RUN_ID, 2L, new LiveEvent.TextDelta("and since"));
 
         assertThat(emitters.get(0).eventText()).contains("and since");
+    }
+
+    @Test
+    void attachShouldRegisterTheObserverBeforeTheReplayQueryTest() {
+        // The documented invariant of the reconnect path: the observer joins BEFORE the replay is
+        // queried, so a frame the run publishes while the replay is in flight is buffered by the
+        // session and drained after the replayed rows, not lost in the gap between the query and
+        // the registration. Losing it would leave a hole in the transcript that only another
+        // reload could fill.
+        RmqAiRun active = AiRunTestSupport.run(RUN_ID, CONVERSATION_ID, 1, RunStatus.RUNNING);
+        when(runRepository.findById(RUN_ID)).thenReturn(Optional.of(active));
+        registry.register(RUN_ID, new AgentRunHandle(RUN_ID, Duration.ofMillis(1)));
+        when(eventRepository.findByConversationIdAfterSeq(CONVERSATION_ID, 0, 200)).thenAnswer(invocation -> {
+            registry.publish(RUN_ID, 2L, new LiveEvent.TextDelta("written while the replay query ran"));
+            return List.of(event(1, "text", "{\"type\":\"text\",\"text\":\"so far\"}"));
+        });
+
+        service.attach(RUN_ID, 0);
+
+        assertThat(emitters.get(0).eventText())
+                .contains("so far")
+                .contains("written while the replay query ran")
+                .doesNotContain("event:done");
+        assertThat(emitters.get(0).completed()).isFalse();
     }
 
     // --- resolution ------------------------------------------------------------
@@ -579,6 +1080,22 @@ class AiRunServiceTest {
         row.setType(type);
         row.setPayload(payload);
         return row;
+    }
+
+    private static RmqAiEvent eventForRun(long runId, int turn, int seq, String type, String payload) {
+        RmqAiEvent row = event(seq, type, payload);
+        row.setRunId(runId);
+        row.setTurn(turn);
+        return row;
+    }
+
+    private void stubReplayRows(List<RmqAiEvent> rows) {
+        when(eventRepository.findByConversationIdAfterSeq(eq(CONVERSATION_ID), anyInt(), anyInt()))
+                .thenAnswer(invocation -> {
+                    int after = invocation.getArgument(1);
+                    int limit = invocation.getArgument(2);
+                    return rows.stream().filter(row -> row.getSeq() > after).limit(limit).toList();
+                });
     }
 
     /** The titles carried by conversation updates, i.e. the renames this service actually wrote. */

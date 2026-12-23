@@ -21,7 +21,7 @@ package catalog
 var defaultDocument = Document{
 	Version:              "2.0.0",
 	MinimumClientVersion: "2.0.0",
-	Digest:               "098b84cd35cfe2dde3b71a1d4381863a54e187517564bbe004b6ea329e8f1814",
+	Digest:               "a271358fe9ec12811181573e005a7bcdc72961ce95b581a7674e0d1046ed272f",
 	Tools: []Tool{
 		{
 			Name:                 "rmq.acl.list",
@@ -40,7 +40,7 @@ var defaultDocument = Document{
 					{Name: "page", Kind: ObjectField, Object: &InputSchema{
 						Fields: []Field{
 							{Name: "page", Flag: "page", Kind: IntegerField, Minimum: 1, HasMinimum: true},
-							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true},
+							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true, Maximum: 100, HasMaximum: true},
 						},
 					}},
 				},
@@ -58,7 +58,7 @@ var defaultDocument = Document{
 			InputSchema: InputSchema{
 				Fields: []Field{
 					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
-					{Name: "id", Flag: "id", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "id", Flag: "id", Description: "Numeric ACL rule id, or the rule's principal on a provider whose rules have no numeric id (Tencent Cloud roles); rmq.acl.list reports no id for those rules.", Kind: StringField, Required: true, MinLength: 1},
 				},
 			},
 			ViewHint: "object",
@@ -96,7 +96,7 @@ var defaultDocument = Document{
 			InputSchema: InputSchema{
 				Fields: []Field{
 					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
-					{Name: "id", Flag: "id", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "id", Flag: "id", Description: "Numeric ACL rule id, or the rule's principal on a provider whose rules have no numeric id (Tencent Cloud roles); rmq.acl.list reports no id for those rules.", Kind: StringField, Required: true, MinLength: 1},
 					{Name: "principal", Flag: "principal", Kind: StringField},
 					{Name: "resource", Flag: "resource", Kind: StringField},
 					{Name: "resourceType", Flag: "resource-type", Kind: StringField},
@@ -120,7 +120,7 @@ var defaultDocument = Document{
 			InputSchema: InputSchema{
 				Fields: []Field{
 					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
-					{Name: "id", Flag: "id", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "id", Flag: "id", Description: "Numeric ACL rule id, or the rule's principal on a provider whose rules have no numeric id (Tencent Cloud roles); rmq.acl.list reports no id for those rules.", Kind: StringField, Required: true, MinLength: 1},
 					{Name: "dry_run", Flag: "dry-run", Description: "When true, preview the mutation without executing it; omit to apply with a confirm_token.", Kind: BooleanField},
 					{Name: "confirm_token", Flag: "confirm-token", Kind: StringField, MinLength: 1},
 					{Name: "break_glass", Flag: "break-glass", Kind: BooleanField},
@@ -163,7 +163,7 @@ var defaultDocument = Document{
 					{Name: "page", Kind: ObjectField, Object: &InputSchema{
 						Fields: []Field{
 							{Name: "page", Flag: "page", Kind: IntegerField, Minimum: 1, HasMinimum: true},
-							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true},
+							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true, Maximum: 100, HasMaximum: true},
 						},
 					}},
 				},
@@ -250,6 +250,7 @@ var defaultDocument = Document{
 			InputSchema: InputSchema{
 				Fields: []Field{
 					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "clusterId", Flag: "cluster-id", Description: "Optional physical RocketMQ cluster identifier within the Studio Instance.", Kind: StringField, MinLength: 1},
 					{Name: "groupName", Flag: "group-name", Description: "Fuzzy consumer group name filter.", Kind: StringField, MinLength: 1},
 				},
 			},
@@ -414,6 +415,24 @@ var defaultDocument = Document{
 			ViewHint: "object",
 		},
 		{
+			Name:                 "rmq.litetopic.extend_ttl",
+			CLI:                  CLI{Resource: "litetopic", Verb: "extend-ttl"},
+			Description:          "Extend the LiteTopic TTL of a registered Lite parent topic on the selected Instance (L2 mutation: dry-run first, then apply with the returned confirm_token). Rewrites the lite.topic.expiration attribute on every broker master; lite topics under the pattern inherit the new TTL. Broker granularity is one minute and the cap is 30 days. Fails with 409 when the pattern is not a registered Lite parent topic and 501 when the cluster has no LiteTopic support. Current pattern state and quota come from rmq.litetopic.list / rmq.litetopic.quota.",
+			RiskLevel:            "L2",
+			Permission:           "litetopic:write",
+			RequiredCapabilities: []string{},
+			InputSchema: InputSchema{
+				Fields: []Field{
+					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "topicPattern", Flag: "topic-pattern", Description: "Registered Lite parent topic whose lite topics' TTL is extended.", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "newTtlMillis", Flag: "new-ttl-millis", Description: "New TTL in milliseconds; the broker rounds to whole minutes and caps at 30 days.", Kind: IntegerField, Required: true, Minimum: 1, HasMinimum: true},
+					{Name: "dry_run", Flag: "dry-run", Description: "When true, preview the mutation without executing it; omit to apply with a confirm_token.", Kind: BooleanField},
+					{Name: "confirm_token", Flag: "confirm-token", Kind: StringField, MinLength: 1},
+				},
+			},
+			ViewHint: "object",
+		},
+		{
 			Name:                 "rmq.message.query",
 			CLI:                  CLI{Resource: "message", Verb: "query"},
 			Description:          "Query RocketMQ messages by identifier: the first non-empty value among msgId, uniqueKey and key (in this order) selects the query path, and at least one of them must be provided. The startTime/endTime window only applies to the uniqueKey and key paths. Results are limited to 20 by default; values above the server-side cap of 100 are reduced to 100. Breaking output change: message bodies are omitted by default, so callers that read items[].body must set includeBody=true.",
@@ -497,7 +516,7 @@ var defaultDocument = Document{
 					{Name: "page", Kind: ObjectField, Object: &InputSchema{
 						Fields: []Field{
 							{Name: "page", Flag: "page", Kind: IntegerField, Minimum: 1, HasMinimum: true},
-							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true},
+							{Name: "pageSize", Flag: "page-size", Kind: IntegerField, Minimum: 1, HasMinimum: true, Maximum: 100, HasMaximum: true},
 						},
 					}},
 				},
@@ -661,6 +680,7 @@ var defaultDocument = Document{
 			InputSchema: InputSchema{
 				Fields: []Field{
 					{Name: "instanceId", Flag: "instance-id", Description: "Studio Instance identifier.", Kind: StringField, Required: true, MinLength: 1},
+					{Name: "clusterId", Flag: "cluster-id", Description: "Optional physical RocketMQ cluster identifier within the Studio Instance.", Kind: StringField, MinLength: 1},
 					{Name: "topicName", Flag: "topic-name", Description: "Fuzzy topic name filter.", Kind: StringField, MinLength: 1},
 					{Name: "type", Flag: "type", Kind: StringField, Enum: []string{"NORMAL", "FIFO", "DELAY", "TRANSACTION", "LITE"}},
 				},

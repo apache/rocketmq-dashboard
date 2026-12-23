@@ -127,6 +127,28 @@ public interface InstanceProvider {
         return listConsumerGroupsPage(instanceId, search, page, pageSize);
     }
 
+    /**
+     * Instance-scoped consumer-group pagination with an optional subscription-mode filter
+     * ("Push" / "Pop"; blank or "ALL" means no restriction). Providers without a mode-aware
+     * store filter their full inventory before paginating, so the page and its total describe
+     * the filtered result set instead of one filtered page of an unfiltered count.
+     */
+    default PageResult<ConsumerGroupVO> listConsumerGroupsPage(String instanceId, String clusterId,
+            String search, String subscriptionMode, int page, int pageSize) {
+        if (subscriptionMode == null || subscriptionMode.isBlank() || "ALL".equals(subscriptionMode)) {
+            return listConsumerGroupsPage(instanceId, clusterId, search, page, pageSize);
+        }
+        List<ConsumerGroupVO> groups = listConsumerGroups(instanceId, search).stream()
+                .filter(group -> group.getSubscriptionMode() != null
+                        && subscriptionMode.equals(group.getSubscriptionMode().name()))
+                .toList();
+        int total = groups.size();
+        long offset = Pagination.pageOffset(page, pageSize);
+        int from = (int) Math.min(offset, total);
+        int to = from + (int) Math.min(pageSize, total - from);
+        return PageResult.of(groups.subList(from, to), total, page, pageSize);
+    }
+
     ConsumerGroupVO createConsumerGroup(String instanceId, ConsumerGroupVO group);
 
     /** Imports an existing consumer group; defaults to creation, providers may override to compare configurations. */
@@ -134,8 +156,13 @@ public interface InstanceProvider {
         return createConsumerGroup(instanceId, group);
     }
 
+    /**
+     * Updates an existing consumer group in place. A provider that cannot update a group must reject the
+     * request rather than fall back to creation: answering an update with the vendor's create call either
+     * fails on the group that already exists or reports success without applying the requested change.
+     */
     default ConsumerGroupVO updateConsumerGroup(String instanceId, ConsumerGroupVO group) {
-        return createConsumerGroup(instanceId, group);
+        throw new BusinessException(501, "Updating an existing consumer group is not supported by this provider");
     }
 
     void deleteConsumerGroup(String instanceId, String groupName);
@@ -231,6 +258,11 @@ public interface InstanceProvider {
 
     default SendMessageVO sendMessage(SendMessageDTO request) {
         throw new UnsupportedOperationException("Message sending is not supported");
+    }
+
+    /** Redelivers with a source topic resolved and checked by the service, never from the send DTO. */
+    default SendMessageVO redeliverMessage(SendMessageDTO request, String sourceTopic) {
+        return sendMessage(request);
     }
 
     default DirectConsumeMessageResultVO consumeMessageDirectly(DirectConsumeMessageDTO request) {

@@ -2,7 +2,17 @@
  * Licensed to the Apache Software Foundation (ASF) under one or more
  * contributor license agreements.  See the NOTICE file distributed with
  * this work for additional information regarding copyright ownership.
- * The ASF licenses this file to You under the Apache License, Version 2.0.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 package org.apache.rocketmq.studio.ops.alert;
 
@@ -78,7 +88,7 @@ class MybatisPlusAlertStateRepositoryTest {
         alert.setInstanceId("local");
         alert.setLabelsJson("{\"consumerGroup\":\"orders\"}");
         RmqSystemAlertMapper alertMapper = mock(RmqSystemAlertMapper.class);
-        when(alertMapper.selectList(any())).thenReturn(List.of(alert));
+        when(alertMapper.selectLatestMetadata(any(), any(), any())).thenReturn(List.of(alert));
         MybatisPlusAlertStateRepository repository = new MybatisPlusAlertStateRepository(mapper, alertMapper);
         AlertRuleVO rule = AlertRuleVO.builder().id(4L).domain(AlertDomain.BUSINESS).enabled(true)
                 .instanceId("local").metric("consumer.lag.total").build();
@@ -92,7 +102,7 @@ class MybatisPlusAlertStateRepositoryTest {
             assertThat(item.instanceId()).isEqualTo("local");
             assertThat(item.labels()).isEqualTo(Map.of("consumerGroup", "orders"));
         });
-        verify(alertMapper).selectList(any());
+        verify(alertMapper).selectLatestMetadata(eq("BUSINESS"), eq("local"), any());
         verify(alertMapper, never()).selectOne(any());
     }
 
@@ -111,7 +121,7 @@ class MybatisPlusAlertStateRepositoryTest {
         state.setCurrentValue(30D);
         when(mapper.selectList(any())).thenReturn(List.of(state));
         RmqSystemAlertMapper alertMapper = mock(RmqSystemAlertMapper.class);
-        when(alertMapper.selectList(any())).thenReturn(List.of(
+        when(alertMapper.selectLatestMetadata(any(), any(), any())).thenReturn(List.of(
                 alert(4L, "fingerprint", "local", "{\"consumerGroup\":\"orders\"}")));
         MybatisPlusAlertStateRepository repository = new MybatisPlusAlertStateRepository(mapper, alertMapper);
         AlertRuleVO rule = AlertRuleVO.builder().id(4L).domain(AlertDomain.BUSINESS).enabled(true)
@@ -141,7 +151,7 @@ class MybatisPlusAlertStateRepositoryTest {
         state.setCurrentValue(10D);
         when(mapper.selectList(any())).thenReturn(List.of(state));
         RmqSystemAlertMapper alertMapper = mock(RmqSystemAlertMapper.class);
-        when(alertMapper.selectList(any())).thenReturn(List.of(
+        when(alertMapper.selectLatestMetadata(any(), any(), any())).thenReturn(List.of(
                 alert(6L, "fingerprint", "local", "{\"consumerGroup\":\"orders\"}")));
         MybatisPlusAlertStateRepository repository = new MybatisPlusAlertStateRepository(mapper, alertMapper);
         AlertRuleVO rule = AlertRuleVO.builder().id(6L).domain(AlertDomain.BUSINESS).enabled(true)
@@ -164,8 +174,7 @@ class MybatisPlusAlertStateRepositoryTest {
         RmqSystemAlertMapper alertMapper = mock(RmqSystemAlertMapper.class);
         RmqSystemAlert firstAlert = alert(4L, "fingerprint-a", "local", "{\"consumerGroup\":\"orders\"}");
         RmqSystemAlert secondAlert = alert(5L, "fingerprint-b", "local", "{\"consumerGroup\":\"payments\"}");
-        RmqSystemAlert staleFirstAlert = alert(4L, "fingerprint-a", "local", "{\"consumerGroup\":\"old\"}");
-        when(alertMapper.selectList(any())).thenReturn(List.of(firstAlert, secondAlert, staleFirstAlert));
+        when(alertMapper.selectLatestMetadata(any(), any(), any())).thenReturn(List.of(firstAlert, secondAlert));
         MybatisPlusAlertStateRepository repository = new MybatisPlusAlertStateRepository(mapper, alertMapper);
         AlertRuleVO firstRule = AlertRuleVO.builder().id(4L).domain(AlertDomain.BUSINESS).enabled(true)
                 .instanceId("local").metric("consumer.lag.total").build();
@@ -178,8 +187,55 @@ class MybatisPlusAlertStateRepositoryTest {
         assertThat(active).hasSize(2);
         assertThat(active).extracting(item -> item.labels().get("consumerGroup"))
                 .containsExactly("orders", "payments");
-        verify(alertMapper, times(1)).selectList(any());
+        verify(alertMapper, times(1)).selectLatestMetadata(eq("BUSINESS"), eq("local"), any());
         verify(alertMapper, never()).selectOne(any());
+    }
+
+    @Test
+    void runtimeReminderIsProjectedOnlyForRemindingStatesTest() {
+        RmqAlertStateMapper mapper = mock(RmqAlertStateMapper.class);
+        LocalDateTime notifiedAt = LocalDateTime.of(2026, 10, 1, 12, 0);
+        RmqAlertState acked = activeState(1L, "f1", AlertStateStatus.ACKED);
+        acked.setLastNotifiedAt(notifiedAt);
+        RmqAlertState resolved = activeState(1L, "f2", AlertStateStatus.RESOLVED);
+        resolved.setLastNotifiedAt(notifiedAt);
+        RmqAlertState firingWithoutReminder = activeState(2L, "f3", AlertStateStatus.FIRING);
+        firingWithoutReminder.setLastNotifiedAt(notifiedAt);
+        RmqAlertState firing = activeState(1L, "f4", AlertStateStatus.FIRING);
+        firing.setLastNotifiedAt(notifiedAt);
+        when(mapper.selectList(any()))
+                .thenReturn(List.of(acked, resolved, firingWithoutReminder, firing));
+        MybatisPlusAlertStateRepository repository = new MybatisPlusAlertStateRepository(mapper,
+                mock(RmqSystemAlertMapper.class));
+
+        List<AlertRuleRuntimeVO> runtimes = repository.findRuntimeByRuleIds(List.of(
+                AlertRuleVO.builder().id(1L).reminderInterval("30m").build(),
+                AlertRuleVO.builder().id(2L).reminderInterval("0s").build()));
+
+        assertThat(runtimes).extracting(AlertRuleRuntimeVO::getFingerprint, AlertRuleRuntimeVO::getNextReminderAt)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("f1", null),
+                        org.assertj.core.groups.Tuple.tuple("f2", null),
+                        org.assertj.core.groups.Tuple.tuple("f3", null),
+                        org.assertj.core.groups.Tuple.tuple("f4", notifiedAt.plusMinutes(30)));
+    }
+
+    @Test
+    void runtimeReminderBeyondTheRepresentableRangeIsNotProjectedTest() {
+        RmqAlertStateMapper mapper = mock(RmqAlertStateMapper.class);
+        LocalDateTime notifiedAt = LocalDateTime.of(2026, 10, 1, 12, 0);
+        RmqAlertState firing = activeState(1L, "f1", AlertStateStatus.FIRING);
+        firing.setLastNotifiedAt(notifiedAt);
+        when(mapper.selectList(any())).thenReturn(List.of(firing));
+        MybatisPlusAlertStateRepository repository = new MybatisPlusAlertStateRepository(mapper,
+                mock(RmqSystemAlertMapper.class));
+
+        List<AlertRuleRuntimeVO> runtimes = repository.findRuntimeByRuleIds(List.of(
+                AlertRuleVO.builder().id(1L).reminderInterval(Long.MAX_VALUE + "s").build()));
+
+        assertThat(runtimes).extracting(AlertRuleRuntimeVO::getFingerprint, AlertRuleRuntimeVO::getNextReminderAt,
+                AlertRuleRuntimeVO::getLastNotifiedAt)
+                .containsExactly(org.assertj.core.groups.Tuple.tuple("f1", null, notifiedAt));
     }
 
     private static RmqAlertState activeState(Long ruleId, String fingerprint, AlertStateStatus status) {

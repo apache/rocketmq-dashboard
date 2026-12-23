@@ -29,7 +29,7 @@ import (
 )
 
 var (
-	CLIVersion = "3.0.0"
+	CLIVersion = "3.1.0"
 	GitCommit  = ""
 	BuildDate  = ""
 )

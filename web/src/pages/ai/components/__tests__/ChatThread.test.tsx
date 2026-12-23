@@ -81,6 +81,8 @@ function renderThread(props: {
   resetKey?: number;
   pendingUserText?: string | null;
   liveBlocks?: RenderBlock[];
+  followups?: string[];
+  onFollowup?: (text: string) => void;
 }) {
   return render(
     <LangProvider>
@@ -90,6 +92,8 @@ function renderThread(props: {
         resetKey={props.resetKey}
         pendingUserText={props.pendingUserText}
         liveBlocks={props.liveBlocks}
+        followups={props.followups}
+        onFollowup={props.onFollowup}
       />
     </LangProvider>,
   );
@@ -121,7 +125,11 @@ describe('ChatThread', () => {
     placeReader(0);
     rerender(
       <LangProvider>
-        <ChatThread bubbles={[userBubble('检查集群状态')]} liveBlocks={appendText([], '部分')} streaming />
+        <ChatThread
+          bubbles={[userBubble('检查集群状态')]}
+          liveBlocks={appendText([], '部分')}
+          streaming
+        />
       </LangProvider>,
     );
     scrollIntoView.mockClear();
@@ -172,9 +180,7 @@ describe('ChatThread', () => {
     // The pending question sits ahead of the streaming answer.
     const pending = screen.getByText('第二个问题');
     const answer = screen.getByText('正在回答');
-    expect(
-      pending.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    expect(pending.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('stopsFollowingAndOffersAJumpOnceTheReaderScrollsUpTest', () => {
@@ -237,6 +243,78 @@ describe('ChatThread', () => {
       </LangProvider>,
     );
     expect(screen.getByTestId('ai-thread-unread')).toHaveTextContent('2');
+  });
+
+  it('counts every new message in a batch without counting updates or removals', () => {
+    const initial = [userBubble('first question')];
+    const { rerender } = renderThread({ bubbles: initial });
+    placeReader(600);
+    fireEvent.scroll(screen.getByTestId('ai-thread-scroll'));
+    scrollIntoView.mockClear();
+    const update = (bubbles: Bubble[]) =>
+      rerender(
+        <LangProvider>
+          <ChatThread bubbles={bubbles} />
+        </LangProvider>,
+      );
+    const batch = [
+      ...initial,
+      assistantBubble('first answer'),
+      userBubble('next question'),
+      assistantBubble('next answer'),
+    ];
+    update(batch);
+    expect(screen.getByTestId('ai-thread-unread')).toHaveTextContent('3');
+    update([...batch.slice(0, -1), assistantBubble('updated next answer')]);
+    expect(screen.getByTestId('ai-thread-unread')).toHaveTextContent('3');
+    update(initial);
+    expect(screen.getByTestId('ai-thread-unread')).toHaveTextContent('3');
+    update([...initial, userBubble('another question'), assistantBubble('another answer')]);
+    expect(screen.getByTestId('ai-thread-unread')).toHaveTextContent('5');
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
+  it('countsPendingQuestionAndWaitingAnswerOnceThroughPersistenceTest', () => {
+    const existing = [userBubble('earlier question'), assistantBubble('earlier answer')];
+    const { rerender } = renderThread({ bubbles: existing });
+    placeReader(600);
+    fireEvent.scroll(screen.getByTestId('ai-thread-scroll'));
+    scrollIntoView.mockClear();
+
+    rerender(
+      <LangProvider>
+        <ChatThread bubbles={existing} pendingUserText="new question" liveBlocks={[]} streaming />
+      </LangProvider>,
+    );
+    expect(screen.getByText('new question')).toBeInTheDocument();
+    expect(screen.getAllByTestId('ai-bubble-user-avatar')).toHaveLength(2);
+    expect(screen.getAllByTestId('ai-bubble-default-avatar')).toHaveLength(2);
+    expect(screen.getByTestId('ai-thread-unread')).toHaveTextContent('2');
+
+    rerender(
+      <LangProvider>
+        <ChatThread
+          bubbles={existing}
+          pendingUserText="new question"
+          liveBlocks={appendText([], 'new answer')}
+          streaming
+        />
+      </LangProvider>,
+    );
+    expect(screen.getByText('new answer')).toBeInTheDocument();
+    expect(screen.getByTestId('ai-thread-unread')).toHaveTextContent('2');
+
+    rerender(
+      <LangProvider>
+        <ChatThread
+          bubbles={[...existing, userBubble('new question'), assistantBubble('new answer')]}
+        />
+      </LangProvider>,
+    );
+    expect(screen.getAllByText('new question')).toHaveLength(1);
+    expect(screen.getAllByText('new answer')).toHaveLength(1);
+    expect(screen.getByTestId('ai-thread-unread')).toHaveTextContent('2');
+    expect(scrollIntoView).not.toHaveBeenCalled();
   });
 
   it('jumpsBackToTheLatestAndClearsTheBadgeTest', async () => {
@@ -326,5 +404,64 @@ describe('ChatThread', () => {
     );
 
     expect(screen.getByText('开始新的对话')).toBeInTheDocument();
+  });
+});
+
+describe('minimap', () => {
+  const transcript = (): Bubble[] => [
+    userBubble('查看集群状态'),
+    assistantBubble('集群正常，broker 两台在线。'),
+    userBubble('Topic 堆积 Top10'),
+    assistantBubble('堆积最高的是 T1，约 12 万条。'),
+    userBubble('诊断消费延迟'),
+  ];
+
+  it('rendersOneTickPerBubbleAndJumpsOnClickTest', () => {
+    renderThread({ bubbles: transcript() });
+
+    expect(screen.getAllByTestId('ai-minimap-tick')).toHaveLength(5);
+
+    scrollIntoView.mockClear();
+    fireEvent.click(screen.getAllByTestId('ai-minimap-tick')[3]);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+  });
+
+  it('staysHiddenForShortTranscriptsTest', () => {
+    renderThread({ bubbles: transcript().slice(0, 3) });
+
+    expect(screen.queryByTestId('ai-minimap')).not.toBeInTheDocument();
+  });
+});
+
+describe('follow-up chips', () => {
+  it('rendersTheSuggestionsAndSendsOneAsAnOrdinaryTurnTest', async () => {
+    const user = userEvent.setup();
+    const onFollowup = vi.fn();
+    renderThread({
+      bubbles: [
+        { role: 'user', blocks: appendText([], '查看集群状态'), createdAt: '2026-09-20T02:12:31' },
+        { role: 'assistant', blocks: appendText([], '集群正常。') },
+      ],
+      followups: ['查看消费位点', '列出 Topic'],
+      onFollowup,
+    });
+
+    const chips = screen.getAllByTestId('ai-followup-chip');
+    expect(chips).toHaveLength(2);
+    await user.click(chips[0]);
+    expect(onFollowup).toHaveBeenCalledWith('查看消费位点');
+  });
+
+  it('rendersNothingWithoutSuggestionsTest', () => {
+    renderThread({
+      bubbles: [
+        { role: 'user', blocks: appendText([], '查看集群状态'), createdAt: '2026-09-20T02:12:31' },
+        { role: 'assistant', blocks: appendText([], '集群正常。') },
+      ],
+      followups: [],
+      onFollowup: vi.fn(),
+    });
+
+    expect(screen.queryByTestId('ai-followups')).not.toBeInTheDocument();
   });
 });

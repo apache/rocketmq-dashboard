@@ -41,6 +41,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
@@ -66,6 +67,17 @@ class SettingsControllerTest extends WebMvcAuthTestSupport {
 
     @MockitoBean
     private NotificationOutboxService notificationOutboxService;
+
+    @Test
+    void scopedGeneralSaveShouldPassPreservationIntentTest() throws Exception {
+        mockMvc.perform(post("/api/settings/general/save").contentType(MediaType.APPLICATION_JSON).content("""
+                {"theme":"dark","compact":false,"desktopNotify":false,"notifySound":false,
+                 "sessionTimeout":60,"requireLogin":false,"llmProvider":"openai","model":"old-model",
+                 "baseUrl":"https://api.openai.com/v1","preserveLlmConfig":true}
+                """))
+                .andExpect(status().isOk());
+        verify(settingsService).saveGeneralSettings(any(GeneralSettingsVO.class), eq(true));
+    }
 
     @Test
     void getGeneralSettingsShouldReturnSettingsTest() throws Exception {
@@ -199,6 +211,56 @@ class SettingsControllerTest extends WebMvcAuthTestSupport {
                                 {
                                   "theme": "light",
                                   "apiKey": "sk-new"
+                                }
+                                """))
+                .andExpect(status().isBadRequest());
+
+        verifyNoInteractions(settingsService);
+    }
+
+    @Test
+    void saveGeneralSettingsShouldCarryTheSessionIdleTimeoutTest() throws Exception {
+        doNothing().when(settingsService).saveGeneralSettings(any(GeneralSettingsVO.class));
+
+        mockMvc.perform(post("/api/settings/general/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "theme": "light",
+                                  "compact": false,
+                                  "desktopNotify": true,
+                                  "notifySound": false,
+                                  "sessionTimeout": 60,
+                                  "sessionIdleTimeout": 0,
+                                  "requireLogin": true,
+                                  "llmProvider": "openai",
+                                  "model": "gpt-4",
+                                  "baseUrl": ""
+                                }
+                                """))
+                .andExpect(status().isOk());
+
+        // 0 is the explicit opt-out and must survive binding instead of being dropped.
+        verify(settingsService).saveGeneralSettings(argThat(settings ->
+                Integer.valueOf(0).equals(settings.getSessionIdleTimeout())));
+    }
+
+    @Test
+    void saveGeneralSettingsShouldRejectOutOfRangeSessionIdleTimeoutTest() throws Exception {
+        mockMvc.perform(post("/api/settings/general/save")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "theme": "light",
+                                  "compact": false,
+                                  "desktopNotify": true,
+                                  "notifySound": false,
+                                  "sessionTimeout": 60,
+                                  "sessionIdleTimeout": 1441,
+                                  "requireLogin": true,
+                                  "llmProvider": "openai",
+                                  "model": "gpt-4",
+                                  "baseUrl": ""
                                 }
                                 """))
                 .andExpect(status().isBadRequest());
@@ -438,6 +500,21 @@ class SettingsControllerTest extends WebMvcAuthTestSupport {
 
         mockMvc.perform(post("/api/settings/datasources/delete")
                         .param("key", "ds-1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)));
+
+        verify(settingsService).deleteDataSource("ds-1");
+    }
+
+    @Test
+    void deleteDataSourceShouldAcceptTheDocumentedKeyBodyTest() throws Exception {
+        doNothing().when(settingsService).deleteDataSource("ds-1");
+
+        // The API spec (§14.7) documents a {"key": ...} body; binding only the query parameter made
+        // a doc-conformant client's request a 400 that deleted nothing.
+        mockMvc.perform(post("/api/settings/datasources/delete")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"key\":\"ds-1\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code", is(200)));
 

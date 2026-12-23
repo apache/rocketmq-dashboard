@@ -43,6 +43,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -137,6 +138,22 @@ class AiConversationServiceTest {
     }
 
     @Test
+    void createShouldRefuseAConfiguredModelTheConversationColumnCannotStoreTest() {
+        when(llmConfigService.getConfig()).thenReturn(LlmConfigVO.builder()
+                .engine(LlmConfigVO.ENGINE_HTTP)
+                .model("m".repeat(129))
+                .build());
+
+        // rmq_ai_conversation.model is VARCHAR(128): the insert would be rejected by the database
+        // (Data too long) and the request would end as a 500 instead of naming the field to shorten.
+        assertThatThrownBy(() -> service.create(OWNER, null, "chat"))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        error -> assertThat(error.getMessage()).contains("128"));
+
+        verify(conversationRepository, never()).insert(any(RmqAiConversation.class));
+    }
+
+    @Test
     void createShouldFallBackToChatForAnUnknownModeTest() {
         // A mode is a UI hint, not a security boundary: an unexpected value degrades instead of failing
         // the request the user just made.
@@ -226,7 +243,76 @@ class AiConversationServiceTest {
         assertThat(AiConversationService.capTitle("y".repeat(600))).hasSize(512);
     }
 
+    @Test
+    void deriveTitleShouldCutOnCodePointBoundariesTest() {
+        // The emoji below is one supplementary character carried as two UTF-16 units. At the
+        // budget the old UTF-16 cut kept only its high surrogate, corrupting the stored title; it
+        // must now stay whole or drop whole.
+        String emoji = String.valueOf(Character.toChars(0x1F600));
+        assertThat(AiConversationService.deriveTitle("x".repeat(39) + emoji))
+                .isEqualTo("x".repeat(39) + emoji);
+        assertThat(AiConversationService.deriveTitle("x".repeat(40) + emoji))
+                .isEqualTo("x".repeat(40));
+        assertThat(AiConversationService.deriveTitle("x".repeat(39) + emoji + "tail"))
+                .isEqualTo("x".repeat(39) + emoji);
+    }
+
+    @Test
+    void capTitleShouldCutOnCodePointBoundariesTest() {
+        String emoji = String.valueOf(Character.toChars(0x1F600));
+        // 32 x (15 y + 1 emoji) fills the 512-code-point budget exactly, but it is 544 UTF-16
+        // units, so the old unit-based cut stopped after 30 groups plus two y's: it lost code
+        // points here rather than splitting an emoji. The next case covers the split itself.
+        String mixed = ("y".repeat(15) + emoji).repeat(32);
+        assertThat(AiConversationService.capTitle(mixed + emoji + "z".repeat(600)))
+                .isEqualTo(mixed);
+        // A three-unit period puts the old 512-unit cut in the middle of a surrogate pair
+        // (512 = 3 x 170 + 2); the cap must drop the whole character instead of storing half of one.
+        assertThat(AiConversationService.capTitle(("y" + emoji).repeat(300)))
+                .isEqualTo(("y" + emoji).repeat(256));
+        // 511 ASCII characters plus one emoji is exactly the 512-code-point budget; appending one
+        // more emoji must drop it whole instead of leaving half a surrogate pair behind.
+        assertThat(AiConversationService.capTitle("y".repeat(511) + emoji + emoji))
+                .isEqualTo("y".repeat(511) + emoji);
+        assertThat(AiConversationService.capTitle(null)).isNull();
+        assertThat(AiConversationService.capTitle("short")).isEqualTo("short");
+    }
+
     // --- timeline --------------------------------------------------------------
+
+    @Test
+    void timelineShouldNotLoadTheWholeRunHistoryForOneEventPageTest() {
+        when(conversationRepository.findByIdAndOwner(CONVERSATION_ID, OWNER))
+                .thenReturn(Optional.of(AiRunTestSupport.conversation(CONVERSATION_ID, OWNER)));
+        RmqAiEvent probe = event(3, "text", "{\"type\":\"text\",\"text\":\"next run\"}");
+        probe.setRunId(12L);
+        when(eventRepository.findByConversationIdAfterSeq(CONVERSATION_ID, 0, 3)).thenReturn(List.of(
+                event(1, "user", "{\"type\":\"user\",\"text\":\"hi\"}"),
+                event(2, "text", "{\"type\":\"text\",\"text\":\"hello\"}"), probe));
+        RmqAiRun run = AiRunTestSupport.run(11L, CONVERSATION_ID, 1, RunStatus.COMPLETED);
+        when(runRepository.findByConversationIdAndIds(eq(CONVERSATION_ID), any()))
+                .thenReturn(List.of(run));
+
+        AiConversationService.TimelinePage page = service.timeline(CONVERSATION_ID, OWNER, 0, 2);
+        assertThat(page.items()).hasSize(2);
+        assertThat(page.runs()).containsExactly(run);
+
+        verify(runRepository, never()).findByConversationId(any());
+        verify(runRepository).findByConversationIdAndIds(eq(CONVERSATION_ID),
+                argThat(ids -> ids.size() == 1 && ids.contains(11L)));
+    }
+
+    @Test
+    void timelineShouldNotQueryRunMetadataForUnreadableEventsTest() {
+        when(conversationRepository.findByIdAndOwner(CONVERSATION_ID, OWNER))
+                .thenReturn(Optional.of(AiRunTestSupport.conversation(CONVERSATION_ID, OWNER)));
+        when(eventRepository.findByConversationIdAfterSeq(CONVERSATION_ID, 0, 3))
+                .thenReturn(List.of(event(1, "text", "invalid json")));
+
+        assertThat(service.timeline(CONVERSATION_ID, OWNER, 0, 2).runs()).isEmpty();
+        verify(runRepository, never()).findByConversationIdAndIds(any(), any());
+        verify(runRepository, never()).findByConversationId(any());
+    }
 
     @Test
     void timelineShouldDeriveTheCursorFromOneExtraRowTest() {
@@ -384,6 +470,66 @@ class AiConversationServiceTest {
         order.verify(workspace).delete(1L);
         order.verify(workspace).delete(2L);
         order.verify(workspace).delete(3L);
+    }
+
+    @Test
+    void retentionShouldSkipAConversationWhoseRunIsStillInFlightTest() {
+        when(conversationRepository.findIdsCreatedBefore(any(LocalDateTime.class), eq(500)))
+                .thenReturn(List.of(1L, 2L));
+        when(runRepository.findActiveConversationIds(List.of(1L, 2L))).thenReturn(Set.of(2L));
+        when(conversationRepository.deleteByIds(anyList())).thenReturn(1);
+
+        service.purgeExpired();
+
+        // The on-request delete stops the active run before it removes anything; a retention pass
+        // that deletes the rows and the workspace of a conversation mid-run leaves the worker
+        // writing into a directory that no longer exists. Retention defers to a later pass instead.
+        verify(eventRepository).deleteByConversationIds(List.of(1L));
+        verify(runRepository).deleteByConversationIds(List.of(1L));
+        verify(conversationRepository).deleteByIds(List.of(1L));
+        verify(workspace, never()).delete(2L);
+    }
+
+    @Test
+    void retentionShouldKeepPagingPastABatchThatHeldABusyConversationTest() {
+        properties.setCleanupBatchSize(2);
+        properties.setCleanupMaxBatches(5);
+        service = newService();
+        when(conversationRepository.findIdsCreatedBefore(any(LocalDateTime.class), eq(2)))
+                .thenReturn(List.of(1L, 2L), List.of(3L, 4L), List.of());
+        when(runRepository.findActiveConversationIds(List.of(1L, 2L))).thenReturn(Set.of(2L));
+        when(conversationRepository.deleteByIds(anyList())).thenReturn(1, 2);
+
+        service.purgeExpired();
+
+        // The first page came back full, so the backlog is not necessarily gone even though only one
+        // of its two rows was deletable. Judging that by the delete count would stop the pass here
+        // and leave conversations 3 and 4 to a later pass for no reason but a busy neighbour.
+        verify(conversationRepository, times(3)).findIdsCreatedBefore(any(), anyInt());
+        verify(conversationRepository).deleteByIds(List.of(1L));
+        verify(conversationRepository).deleteByIds(List.of(3L, 4L));
+        verify(workspace, never()).delete(2L);
+    }
+
+    @Test
+    void retentionShouldNotGiveUpWhenAWholeBatchIsBusyTest() {
+        properties.setCleanupBatchSize(2);
+        properties.setCleanupMaxBatches(5);
+        service = newService();
+        when(conversationRepository.findIdsCreatedBefore(any(LocalDateTime.class), eq(2)))
+                .thenReturn(List.of(1L, 2L), List.of(3L, 4L), List.of());
+        when(runRepository.findActiveConversationIds(List.of(1L, 2L))).thenReturn(Set.of(1L, 2L));
+        when(conversationRepository.deleteByIds(anyList())).thenReturn(2);
+
+        service.purgeExpired();
+
+        // Nothing on the first page is deletable, so the query answers the same page again: bounded
+        // by cleanupMaxBatches, and only reachable while a run is genuinely live, because the orphan
+        // sweep already terminated every ownerless one earlier in this same pass.
+        verify(conversationRepository, times(3)).findIdsCreatedBefore(any(), anyInt());
+        verify(conversationRepository).deleteByIds(List.of(3L, 4L));
+        verify(workspace, never()).delete(1L);
+        verify(workspace, never()).delete(2L);
     }
 
     @Test
