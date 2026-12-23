@@ -219,32 +219,32 @@ const SystemAlertsPage = ({ embedded = false }: { embedded?: boolean } = {}) => 
   useEffect(() => {
     let cancelled = false;
 
-    void listSystemAlertsPage({
-      ...currentQuery(),
-      page,
-      pageSize,
-    })
-      .then((data: PageResult<SystemAlert>) => {
+    const loadAlerts = async () => {
+      setLoading(true);
+      try {
+        const data: PageResult<SystemAlert> = await listSystemAlertsPage({
+          ...currentQuery(),
+          page,
+          pageSize,
+        });
+        if (cancelled) return;
+        setAlerts(data.items);
+        setTotal(data.total);
+        setLoadFailed(false);
+        setSelectedIds([]);
+        setExpandedIds([]);
+      } catch {
         if (!cancelled) {
-          setAlerts(data.items);
-          setTotal(data.total);
-          setLoadFailed(false);
-          // A fresh page of alerts invalidates any selection or expansion made against the old one.
-          setSelectedIds([]);
-          setExpandedIds([]);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          // A failed read must not leave the page reporting "0 unacknowledged" for a store it
-          // never reached, and the alert surfaces below must offer a retry.
           message.error(t('sysAlerts.loadFailed'));
           setLoadFailed(true);
         }
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setLoading(false);
-      });
+      }
+    };
+
+    void loadAlerts();
+
     void getCollectorStatus()
       .then((status) => {
         if (!cancelled) setCollectorStatus(status);
