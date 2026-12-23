@@ -36,6 +36,7 @@ import org.apache.rocketmq.studio.common.domain.enums.SubscriptionMode;
 import org.apache.rocketmq.studio.common.domain.enums.TopicPerm;
 import org.apache.rocketmq.studio.common.domain.enums.TopicType;
 import org.apache.rocketmq.studio.common.exception.BusinessException;
+import org.apache.rocketmq.studio.common.util.MessagePropertyDisplay;
 import org.apache.rocketmq.studio.instance.group.ConsumerGroupVO;
 import org.apache.rocketmq.studio.instance.group.CreateConsumerGroupDTO;
 import org.apache.rocketmq.studio.instance.group.ImportConsumerGroupsResultVO;
@@ -51,6 +52,7 @@ import org.apache.rocketmq.studio.provider.apache.MetadataProvider;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -110,6 +112,9 @@ class MetadataServiceTest {
     @Mock
     private ResourceOwnershipGuard ownershipGuard;
 
+    @Mock
+    private org.apache.rocketmq.studio.provider.LiteTopicProvider liteTopicProvider;
+
     @InjectMocks
     private MetadataService metadataService;
 
@@ -162,6 +167,40 @@ class MetadataServiceTest {
         assertThat(request.getValue().getTopic()).isEqualTo("%RETRY%group-a");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"orders", "%DLQ%group-a"})
+    void redeliveryPreservesCloudSendContractTest(String sourceTopic) {
+        MessageRecordVO source = MessageRecordVO.builder().topic(sourceTopic).body("payload")
+                .properties(Map.of("tenant", "alpha")).build();
+        when(cloudProvider.sendMessage(any())).thenReturn(SendMessageVO.builder().msgId("cloud-msg").build());
+
+        SendMessageVO result = metadataService.redeliverMessage("cloud-instance", "group-a", source, null);
+
+        assertThat(result.getMsgId()).isEqualTo("cloud-msg");
+        ArgumentCaptor<SendMessageDTO> request = ArgumentCaptor.forClass(SendMessageDTO.class);
+        verify(cloudProvider).sendMessage(request.capture());
+        assertThat(request.getValue().getTopic()).isEqualTo("%RETRY%group-a");
+        assertThat(request.getValue().getProperties()).containsOnlyKeys("tenant");
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    void cloudRedeliveryOfAnEmptySourceBodyIsRejectedTest(String sourceBody) {
+        // Redelivery builds its DTO internally, so the @NotEmpty screening on the HTTP send request
+        // never sees it, and a stored message legitimately reports a null body. Without the guard in
+        // requireSendMessageRequest a cloud instance would forward the empty payload to the vendor
+        // SDK and surface its failure instead of a local 400.
+        MessageRecordVO source = MessageRecordVO.builder().topic("orders").body(sourceBody)
+                .properties(Map.of("tenant", "alpha")).build();
+
+        assertThatThrownBy(() -> metadataService.redeliverMessage("cloud-instance", "group-a", source, null))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("body must not be empty")
+                .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(400));
+
+        verifyNoInteractions(cloudProvider);
+    }
+
     @Test
     void redeliverMessageShouldFilterSystemReservedPropertiesTest() {
         // §15.5.1: copying KEYS/TAGS/UNIQ_KEY verbatim makes putUserProperty reject the send.
@@ -197,6 +236,194 @@ class MetadataServiceTest {
                 .containsExactlyInAnyOrderEntriesOf(Map.of("tenant", "alpha"));
         assertThat(request.getValue().getTag()).isEqualTo("paid");
         assertThat(request.getValue().getKey()).isEqualTo("order-1");
+    }
+
+    @Test
+    void redeliverMessageShouldRefuseATruncatedSourceBodyTest() {
+        // The message explorer hands out a display projection whose body stops at 64 KiB; publishing
+        // that projection as the redelivered payload drops the rest of the source message.
+        MessageRecordVO original = MessageRecordVO.builder()
+                .msgId("msg-original")
+                .topic("orders")
+                .body("x".repeat(65536))
+                .bodyEncoding("UTF-8")
+                .bodyTruncated(true)
+                .build();
+        when(messageService.queryMessages(
+                "instance-a", "orders", "msg-original", null, null, null, null))
+                .thenReturn(List.of(original));
+
+        assertThatThrownBy(() -> metadataService.redeliverMessage(
+                "instance-a", "group-a", "orders", "msg-original", "orders-copy"))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("truncated")
+                .satisfies(ex -> assertThat(((BusinessException) ex).getCode()).isEqualTo(409));
+
+        verify(apacheProvider, never()).sendMessage(any(SendMessageDTO.class));
+    }
+
+    @Test
+    void redeliverMessageShouldRefuseABase64SourceBodyTest() {
+        // A binary body is projected as Base64 text; republishing that text stores different bytes.
+        MessageRecordVO original = MessageRecordVO.builder()
+                .msgId("msg-original")
+                .topic("orders")
+                .body("AAECAwQ=")
+                .bodyEncoding("BASE64")
+                .build();
+        when(messageService.queryMessages(
+                "instance-a", "orders", "msg-original", null, null, null, null))
+                .thenReturn(List.of(original));
+
+        assertThatThrownBy(() -> metadataService.redeliverMessage(
+                "instance-a", "group-a", "orders", "msg-original", null))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("binary")
+                .satisfies(ex -> assertThat(((BusinessException) ex).getCode()).isEqualTo(409));
+
+        verify(apacheProvider, never()).sendMessage(any(SendMessageDTO.class));
+    }
+
+    @Test
+    void redeliverMessageShouldRefuseATruncatedSourcePropertySetTest() {
+        // The flag is true AND a visible user property carries an abbreviated value: the
+        // user-property set really is incomplete, so the redelivery must be refused.
+        MessageRecordVO original = MessageRecordVO.builder()
+                .msgId("msg-original")
+                .topic("orders")
+                .body("payload")
+                .properties(Map.of("tenant", "alpha..."))
+                .propertiesTruncated(true)
+                .build();
+        when(messageService.queryMessages(
+                "instance-a", "orders", "msg-original", null, null, null, null))
+                .thenReturn(List.of(original));
+
+        assertThatThrownBy(() -> metadataService.redeliverMessage(
+                "instance-a", "group-a", "orders", "msg-original", null))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("properties")
+                .satisfies(ex -> assertThat(((BusinessException) ex).getCode()).isEqualTo(409));
+
+        verify(apacheProvider, never()).sendMessage(any(SendMessageDTO.class));
+    }
+
+    @Test
+    void redeliverMessageShouldAllowATruncatedFlagCausedOnlyBySystemPropertiesTest() {
+        // propertiesTruncated is computed over the raw map including broker system keys, but
+        // redelivery discards system keys anyway: with no visible user property abbreviated,
+        // the user-property set is intact and the redelivery must go through.
+        Map<String, String> properties = new HashMap<>();
+        properties.put(MessageConst.PROPERTY_KEYS, "order-1");
+        properties.put(MessageConst.PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX, "uniq");
+        properties.put(MessageConst.PROPERTY_REAL_TOPIC, "orders");
+        properties.put("tenant", "alpha");
+        MessageRecordVO original = MessageRecordVO.builder()
+                .msgId("msg-original")
+                .topic("orders")
+                .body("payload")
+                .properties(properties)
+                .propertiesTruncated(true)
+                .build();
+        when(messageService.queryMessages(
+                "instance-a", "orders", "msg-original", null, null, null, null))
+                .thenReturn(List.of(original));
+        when(apacheProvider.sendMessage(any(SendMessageDTO.class)))
+                .thenReturn(SendMessageVO.builder().msgId("msg-new").build());
+
+        metadataService.redeliverMessage("instance-a", "group-a", "orders", "msg-original", null);
+
+        ArgumentCaptor<SendMessageDTO> request = ArgumentCaptor.forClass(SendMessageDTO.class);
+        verify(apacheProvider).sendMessage(request.capture());
+        assertThat(request.getValue().getProperties()).containsExactlyEntriesOf(Map.of("tenant", "alpha"));
+    }
+
+    @Test
+    void redeliverMessageShouldAllowATruncatedFlagWithAnIntactUserPropertySetBelowTheCapTest() {
+        // MessageConst.STRING_HASH_SET holds 54 system keys, so this projection stays below the
+        // 64-entry cap; with no abbreviated value the two user properties are provably intact.
+        Map<String, String> properties = new HashMap<>();
+        for (String key : MessageConst.STRING_HASH_SET) {
+            properties.put(key, "v");
+        }
+        properties.put("tenant", "alpha");
+        properties.put("region", "cn-hangzhou");
+        assertThat(properties).hasSizeLessThan(MessagePropertyDisplay.MAX_PROPERTIES);
+        MessageRecordVO original = MessageRecordVO.builder()
+                .msgId("msg-original")
+                .topic("orders")
+                .body("payload")
+                .properties(properties)
+                .propertiesTruncated(true)
+                .build();
+        when(messageService.queryMessages(
+                "instance-a", "orders", "msg-original", null, null, null, null))
+                .thenReturn(List.of(original));
+        when(apacheProvider.sendMessage(any(SendMessageDTO.class)))
+                .thenReturn(SendMessageVO.builder().msgId("msg-new").build());
+
+        metadataService.redeliverMessage("instance-a", "group-a", "orders", "msg-original", null);
+
+        ArgumentCaptor<SendMessageDTO> request = ArgumentCaptor.forClass(SendMessageDTO.class);
+        verify(apacheProvider).sendMessage(request.capture());
+        assertThat(request.getValue().getProperties())
+                .containsExactlyInAnyOrderEntriesOf(Map.of("tenant", "alpha", "region", "cn-hangzhou"));
+    }
+
+    @Test
+    void redeliverMessageShouldRefuseAPropertySetThatReachedTheDisplayCapTest() {
+        // A projection holding exactly MAX_PROPERTIES entries can only come from a raw map that
+        // had more, and limitProperties dropped the overflow whole - sorted by key, that overflow
+        // is the lowercase user keys, so the republished message would carry fewer properties.
+        Map<String, String> properties = new HashMap<>();
+        for (String key : MessageConst.STRING_HASH_SET) {
+            properties.put(key, "v");
+        }
+        for (int i = properties.size(); i < MessagePropertyDisplay.MAX_PROPERTIES; i++) {
+            properties.put("user" + i, "v");
+        }
+        assertThat(properties).hasSize(MessagePropertyDisplay.MAX_PROPERTIES);
+        MessageRecordVO original = MessageRecordVO.builder()
+                .msgId("msg-original")
+                .topic("orders")
+                .body("payload")
+                .properties(properties)
+                .propertiesTruncated(true)
+                .build();
+        when(messageService.queryMessages(
+                "instance-a", "orders", "msg-original", null, null, null, null))
+                .thenReturn(List.of(original));
+
+        assertThatThrownBy(() -> metadataService.redeliverMessage(
+                "instance-a", "group-a", "orders", "msg-original", null))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("display cap")
+                .satisfies(ex -> assertThat(((BusinessException) ex).getCode()).isEqualTo(409));
+
+        verify(apacheProvider, never()).sendMessage(any(SendMessageDTO.class));
+    }
+
+    @Test
+    void redeliverMessageShouldAllowNonSystemPropertiesWhoseValuesEndInEllipsisTest() {
+        // A complete user value can legitimately end in "...": without propertiesTruncated the
+        // abbreviation marker alone must never refuse a redelivery.
+        MessageRecordVO original = MessageRecordVO.builder()
+                .msgId("msg-original")
+                .topic("orders")
+                .body("payload")
+                .properties(Map.of("tenant", "alpha..."))
+                .build();
+        when(messageService.queryMessages(
+                "instance-a", "orders", "msg-original", null, null, null, null))
+                .thenReturn(List.of(original));
+        when(apacheProvider.sendMessage(any(SendMessageDTO.class)))
+                .thenReturn(SendMessageVO.builder().msgId("msg-new").build());
+
+        metadataService.redeliverMessage("instance-a", "group-a", "orders", "msg-original", null);
+
+        ArgumentCaptor<SendMessageDTO> request = ArgumentCaptor.forClass(SendMessageDTO.class);
+        verify(apacheProvider).sendMessage(request.capture());
+        assertThat(request.getValue().getProperties()).containsExactlyEntriesOf(Map.of("tenant", "alpha..."));
     }
 
     @Test
@@ -240,7 +467,9 @@ class MetadataServiceTest {
                 call.<java.util.function.Supplier<Object>>getArgument(2).get());
         lenient().when(providerRegistry.forVendor(InstanceVendor.APACHE)).thenReturn(apacheProvider);
         lenient().when(apacheProvider.vendor()).thenReturn(InstanceVendor.APACHE);
+        lenient().when(apacheProvider.redeliverMessage(any(), anyString())).thenCallRealMethod();
         lenient().when(cloudProvider.vendor()).thenReturn(InstanceVendor.TENCENT);
+        lenient().when(cloudProvider.redeliverMessage(any(), anyString())).thenCallRealMethod();
         lenient().when(providerRegistry.byInstanceId("instance-a")).thenReturn(java.util.Optional.of(apacheProvider));
         lenient().when(providerRegistry.byInstanceId("cloud-instance")).thenReturn(java.util.Optional.of(cloudProvider));
         lenient().when(instanceResolver.findByIdentifier(org.mockito.ArgumentMatchers.anyString()))
@@ -393,6 +622,47 @@ class MetadataServiceTest {
         verifyNoInteractions(operationAuditService);
     }
 
+    @Test
+    void createTopicShouldRejectARemarkTheRegistrationColumnCannotStoreTest() {
+        TopicVO input = new TopicVO();
+        input.setName("orders");
+        input.setWriteQueues(8);
+        input.setReadQueues(8);
+        input.setRemark("r".repeat(256));
+
+        assertThatThrownBy(() -> metadataService.createTopic("instance-a", input))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("must not exceed 255 characters");
+
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void createTopicShouldAcceptARemarkAtTheRegistrationColumnWidthTest() {
+        TopicVO input = new TopicVO();
+        input.setName("orders");
+        input.setWriteQueues(8);
+        input.setReadQueues(8);
+        input.setRemark("r".repeat(255));
+        when(apacheProvider.createTopic(eq("instance-a"), any(TopicVO.class))).thenReturn(input);
+
+        assertThat(metadataService.createTopic("instance-a", input).getRemark()).hasSize(255);
+        verify(apacheProvider).createTopic("instance-a", input);
+    }
+
+    @Test
+    void createConsumerGroupShouldRejectANameTheRegistrationColumnCannotStoreTest() {
+        ConsumerGroupVO group = new ConsumerGroupVO();
+        group.setName("g".repeat(256));
+        group.setInstanceId("instance-a");
+
+        assertThatThrownBy(() -> metadataService.createConsumerGroup(group))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("must not exceed 255 characters");
+
+        verifyNoInteractions(apacheProvider);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void createTopicShouldRejectSystemTopicNamesTest(boolean explicitInstance) {
@@ -412,6 +682,146 @@ class MetadataServiceTest {
                 .hasMessageContaining("System topics cannot be created");
 
         verifyNoInteractions(apacheProvider, operationAuditService);
+    }
+
+    @Test
+    void createTopicShouldPassLiteTtlMinutesToProviderTest() {
+        lenient().when(liteTopicProvider.isSupported()).thenReturn(true);
+        TopicVO input = new TopicVO();
+        input.setName("chat");
+        input.setInstanceId("instance-a");
+        input.setType(TopicType.LITE);
+        input.setLiteTtlMinutes(1440);
+        when(apacheProvider.createTopic(any(), any(TopicVO.class))).thenReturn(input);
+
+        TopicVO result = metadataService.createTopic(input);
+
+        assertThat(result.getLiteTtlMinutes()).isEqualTo(1440);
+        verify(apacheProvider).createTopic("instance-a", input);
+    }
+
+    @Test
+    void createTopicRejectsLiteTtlMinutesForNonLiteTypesTest() {
+        TopicVO input = new TopicVO();
+        input.setName("orders");
+        input.setInstanceId("instance-a");
+        input.setType(TopicType.NORMAL);
+        input.setLiteTtlMinutes(1440);
+
+        assertThatThrownBy(() -> metadataService.createTopic(input))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(400);
+                    assertThat(error.getMessage()).contains("liteTtlMinutes is only accepted when type is LITE");
+                });
+
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1, 43201})
+    void createTopicRejectsLiteTtlMinutesOutsideBoundsTest(int ttlMinutes) {
+        TopicVO input = new TopicVO();
+        input.setName("chat");
+        input.setInstanceId("instance-a");
+        input.setType(TopicType.LITE);
+        input.setLiteTtlMinutes(ttlMinutes);
+
+        assertThatThrownBy(() -> metadataService.createTopic(input))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(400);
+                    assertThat(error.getMessage()).contains("liteTtlMinutes must be between 1 and 43200");
+                });
+
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void createTopicRejectsDollarInLiteParentNameTest() {
+        TopicVO input = new TopicVO();
+        input.setName("chat$room");
+        input.setInstanceId("instance-a");
+        input.setType(TopicType.LITE);
+        input.setLiteTtlMinutes(1440);
+
+        assertThatThrownBy(() -> metadataService.createTopic(input))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(400);
+                    assertThat(error.getMessage()).contains("must not contain '$'");
+                });
+
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void createTopicRejectsLiteWhenLiteTopicIsUnsupportedTest() {
+        when(liteTopicProvider.isSupported()).thenReturn(false);
+        TopicVO input = new TopicVO();
+        input.setName("chat");
+        input.setInstanceId("instance-a");
+        input.setType(TopicType.LITE);
+        input.setLiteTtlMinutes(1440);
+
+        assertThatThrownBy(() -> metadataService.createTopic(input))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(501);
+                    assertThat(error.getMessage()).isEqualTo("LiteTopic is not supported by this provider");
+                });
+
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void updateTopicRejectsLiteTtlMinutesTest() {
+        TopicVO input = new TopicVO();
+        input.setName("chat");
+        input.setInstanceId("instance-a");
+        input.setType(TopicType.LITE);
+        input.setLiteTtlMinutes(60);
+
+        assertThatThrownBy(() -> metadataService.updateTopic(input))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(400);
+                    assertThat(error.getMessage()).contains("create-only");
+                });
+
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void createTopicRejectsLiteParentOnCloudVendorInstanceTest() {
+        // A cloud OpenAPI has no lite.topic.expiration equivalent, so a LITE parent created there
+        // would keep the broker's -1 (never expire) default and stay outside the vendor's control
+        // plane. The gate is the same requireSupportedProvider the LiteTopic TTL write uses.
+        TopicVO input = new TopicVO();
+        input.setName("chat");
+        input.setInstanceId("cloud-instance");
+        input.setType(TopicType.LITE);
+        input.setLiteTtlMinutes(1440);
+
+        assertThatThrownBy(() -> metadataService.createTopic(input))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(501);
+                    assertThat(error.getMessage()).contains("Cloud resources are not registered");
+                });
+
+        verifyNoInteractions(apacheProvider, cloudProvider, operationAuditService);
+    }
+
+    @Test
+    void createTopicDefaultsLiteTtlMinutesWhenOmittedTest() {
+        lenient().when(liteTopicProvider.isSupported()).thenReturn(true);
+        TopicVO input = new TopicVO();
+        input.setName("chat");
+        input.setInstanceId("instance-a");
+        input.setType(TopicType.LITE);
+        when(apacheProvider.createTopic(any(), any(TopicVO.class))).thenReturn(input);
+
+        metadataService.createTopic(input);
+
+        // Pinned to the literal so raising or lowering the default fails here: forwarding a LITE
+        // create with no TTL would store the broker's -1, i.e. a parent that never expires.
+        assertThat(input.getLiteTtlMinutes()).isEqualTo(1440);
+        verify(apacheProvider).createTopic("instance-a", input);
     }
 
     @Test
@@ -446,7 +856,7 @@ class MetadataServiceTest {
         TopicVO hidden = topic("users-topic", "=formula", TopicType.NORMAL);
         when(apacheProvider.listTopics("instance-a", "NORMAL", "orders")).thenReturn(List.of(low, hidden, high));
 
-        String csv = metadataService.exportTopics("instance-a", " NORMAL ", " orders ",
+        String csv = metadataService.exportTopics("instance-a", null, " NORMAL ", " orders ",
                 List.of("orders-high", "orders-low"));
 
         assertThat(csv).contains("\"Name\",\"Namespace\",\"Type\"");
@@ -454,6 +864,22 @@ class MetadataServiceTest {
         assertThat(csv).contains("\"orders-low\",\"'\t=orders\",\"NORMAL\"");
         assertThat(csv).doesNotContain("users-topic");
         assertThat(csv.indexOf("\"orders-high\"")).isLessThan(csv.indexOf("\"orders-low\""));
+        verify(apacheProvider).listTopics("instance-a", "NORMAL", "orders");
+    }
+
+    @Test
+    void exportTopicsShouldApplyInstanceClusterFilter() {
+        TopicVO clusterATopic = topic("orders-a", "cluster-a", TopicType.NORMAL);
+        TopicVO clusterBTopic = topic("orders-b", "cluster-b", TopicType.NORMAL);
+        clusterATopic.setClusterId("cluster-a");
+        clusterBTopic.setClusterId("cluster-b");
+        when(apacheProvider.listTopics("instance-a", "NORMAL", "orders"))
+                .thenReturn(List.of(clusterATopic, clusterBTopic));
+
+        String csv = metadataService.exportTopics("instance-a", "cluster-a", "NORMAL", "orders", List.of());
+
+        assertThat(csv).contains("\"orders-a\"");
+        assertThat(csv).doesNotContain("orders-b");
         verify(apacheProvider).listTopics("instance-a", "NORMAL", "orders");
     }
 
@@ -506,39 +932,21 @@ class MetadataServiceTest {
     }
 
     @Test
-    void crossInstanceWritesStopBeforeProviderTest() {
-        when(ownershipGuard.check(any(), any(), org.mockito.ArgumentMatchers.anyBoolean()))
+    void crossInstanceDeletesAndMessageOpsStopBeforeProviderTest() {
+        when(ownershipGuard.checkOwnerInDomain(any(), any(), org.mockito.ArgumentMatchers.anyBoolean()))
                 .thenThrow(new BusinessException(409, "Resource belongs to another instance"));
-        TopicVO topic = topic("orders", null, TopicType.NORMAL);
-        topic.setInstanceId("instance-a");
         ConsumerGroupVO group = new ConsumerGroupVO();
         group.setName("buyers");
         group.setInstanceId("instance-a");
-        assertCode(() -> metadataService.createTopic(topic), 409);
-        assertCode(() -> metadataService.updateTopic(topic), 409);
+        // Registration writes resolve ownership inside the provider slot reservation instead,
+        // so only the delete and message paths pre-check here.
         assertCode(() -> metadataService.deleteTopic("instance-a", "orders"), 409);
-        assertCode(() -> metadataService.createConsumerGroup(group), 409);
-        assertCode(() -> metadataService.updateConsumerGroup(group), 409);
         assertCode(() -> metadataService.deleteConsumerGroup("instance-a", "buyers"), 409);
         assertCode(() -> metadataService.resetOffset("instance-a", "buyers", 1L, "orders"), 409);
         assertCode(() -> metadataService.skipAccumulated("instance-a", "buyers", "orders"), 409);
         assertCode(() -> metadataService.redeliverMessage("instance-a", "buyers", "orders", "msg", null), 409);
         assertCode(() -> metadataService.sendMessage(SendMessageDTO.builder()
                 .instanceId("instance-a").topic("orders").body("x").build()), 409);
-        var topics = metadataService.importTopics("instance-a", List.of(topicImportRequest("orders", null)));
-        assertThat(topics.getFailed()).isEqualTo(1);
-        assertThat(topics.getFailures()).singleElement().satisfies(failure -> {
-            assertThat(failure.getName()).isEqualTo("orders");
-            assertThat(failure.getIndex()).isZero();
-            assertThat(failure.getMessage()).isEqualTo("Resource belongs to another instance");
-        });
-        var groups = metadataService.importConsumerGroups("instance-a", List.of(importRequest("buyers", null)));
-        assertThat(groups.getFailed()).isEqualTo(1);
-        assertThat(groups.getFailures()).singleElement().satisfies(failure -> {
-            assertThat(failure.getName()).isEqualTo("buyers");
-            assertThat(failure.getIndex()).isZero();
-            assertThat(failure.getMessage()).isEqualTo("Resource belongs to another instance");
-        });
         verifyNoInteractions(apacheProvider, cloudProvider, adminClient, runtimeAdminClientResolver, messageService);
     }
 
@@ -778,7 +1186,7 @@ class MetadataServiceTest {
     void listConsumerGroupsPageShouldPaginateFromOneBasedIndexes() {
         ConsumerGroupVO third = new ConsumerGroupVO();
         third.setName("cg-c");
-        when(apacheProvider.listConsumerGroupsPage("instance-a", null, "order", 2, 2))
+        when(apacheProvider.listConsumerGroupsPage("instance-a", null, "order", null, 2, 2))
                 .thenReturn(PageResult.of(List.of(third), 3, 2, 2));
 
         PageResult<ConsumerGroupVO> result =
@@ -788,7 +1196,7 @@ class MetadataServiceTest {
         assertThat(result.getTotal()).isEqualTo(3);
         assertThat(result.getPage()).isEqualTo(2);
         assertThat(result.getSize()).isEqualTo(2);
-        verify(apacheProvider).listConsumerGroupsPage("instance-a", null, "order", 2, 2);
+        verify(apacheProvider).listConsumerGroupsPage("instance-a", null, "order", null, 2, 2);
         verify(apacheProvider, org.mockito.Mockito.never()).listConsumerGroups("instance-a", "order");
     }
 
@@ -797,7 +1205,7 @@ class MetadataServiceTest {
         ConsumerGroupVO clusterAGroup = new ConsumerGroupVO();
         clusterAGroup.setName("group-a");
         clusterAGroup.setClusterId("cluster-a");
-        when(apacheProvider.listConsumerGroupsPage("instance-a", "cluster-a", null, 1, 20))
+        when(apacheProvider.listConsumerGroupsPage("instance-a", "cluster-a", null, null, 1, 20))
                 .thenReturn(PageResult.of(List.of(clusterAGroup), 1, 1, 20));
 
         PageResult<ConsumerGroupVO> result = metadataService.listConsumerGroupsPage(
@@ -805,7 +1213,54 @@ class MetadataServiceTest {
 
         assertThat(result.getItems()).containsExactly(clusterAGroup);
         assertThat(result.getTotal()).isEqualTo(1);
-        verify(apacheProvider).listConsumerGroupsPage("instance-a", "cluster-a", null, 1, 20);
+        verify(apacheProvider).listConsumerGroupsPage("instance-a", "cluster-a", null, null, 1, 20);
+    }
+
+    @Test
+    void listConsumerGroupsPageShouldPassSubscriptionModeToTheProviderTest() {
+        ConsumerGroupVO pushGroup = new ConsumerGroupVO();
+        pushGroup.setName("group-push");
+        when(apacheProvider.listConsumerGroupsPage("instance-a", null, null, "Push", 1, 20))
+                .thenReturn(PageResult.of(List.of(pushGroup), 1, 1, 20));
+
+        PageResult<ConsumerGroupVO> result = metadataService.listConsumerGroupsPage(
+                "instance-a", null, null, " Push ", 1, 20);
+
+        assertThat(result.getItems()).containsExactly(pushGroup);
+        verify(apacheProvider).listConsumerGroupsPage("instance-a", null, null, "Push", 1, 20);
+    }
+
+    @Test
+    void listConsumerGroupsPageShouldTreatAllAsNoSubscriptionModeTest() {
+        when(apacheProvider.listConsumerGroupsPage("instance-a", null, null, null, 1, 20))
+                .thenReturn(PageResult.empty(1, 20));
+
+        metadataService.listConsumerGroupsPage("instance-a", null, null, "ALL", 1, 20);
+
+        verify(apacheProvider).listConsumerGroupsPage("instance-a", null, null, null, 1, 20);
+    }
+
+    @Test
+    void listConsumerGroupsPageShouldFilterModeOverTheFullLegacyInventoryTest() {
+        ConsumerGroupVO pushGroup = new ConsumerGroupVO();
+        pushGroup.setName("group-push");
+        pushGroup.setSubscriptionMode(SubscriptionMode.Push);
+        ConsumerGroupVO popGroup = new ConsumerGroupVO();
+        popGroup.setName("group-pop");
+        popGroup.setSubscriptionMode(SubscriptionMode.Pop);
+        when(metadataProvider.listConsumerGroups("cluster-1", "order"))
+                .thenReturn(List.of(pushGroup, popGroup));
+
+        PageResult<ConsumerGroupVO> result = metadataService.listConsumerGroupsPage(
+                null, "cluster-1", "order", "Push", 2, 1);
+
+        // Only one Push row exists, so page 2 with size 1 is past the filtered total.
+        assertThat(result.getItems()).isEmpty();
+        assertThat(result.getTotal()).isEqualTo(1);
+        org.mockito.Mockito.verify(metadataProvider, org.mockito.Mockito.never())
+                .listConsumerGroupsPage(org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyInt(),
+                        org.mockito.ArgumentMatchers.anyInt());
     }
 
     @Test
@@ -858,6 +1313,37 @@ class MetadataServiceTest {
         assertThat(metadataService.refreshConsumerGroup("instance-a", "cg-gone")).isNull();
     }
 
+    @Test
+    void consumerGroupConfigurationsShouldExactMatchTrimmedNameWithinProviderSearchResults() {
+        ConsumerGroupVO similar = new ConsumerGroupVO();
+        similar.setName("cg-order-archive");
+        ConsumerGroupVO group = new ConsumerGroupVO();
+        group.setName("cg-order");
+        when(apacheProvider.listConsumerGroups("instance-a", "cg-order"))
+                .thenReturn(List.of(similar, group));
+
+        List<ConsumerGroupVO> result = metadataService.consumerGroupConfigurations("instance-a", "  cg-order  ");
+
+        assertThat(result).containsExactly(group);
+        verify(apacheProvider).listConsumerGroups("instance-a", "cg-order");
+    }
+
+    @Test
+    void consumerGroupConfigurationsShouldRejectBlankNameBeforeProviderResolution() {
+        assertCode(() -> metadataService.consumerGroupConfigurations("instance-a", "   "), 400);
+
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void consumerGroupConfigurationsShouldReportNotFoundWhenGroupMissing() {
+        when(apacheProvider.listConsumerGroups("instance-a", "cg-gone")).thenReturn(List.of());
+
+        assertThatThrownBy(() -> metadataService.consumerGroupConfigurations("instance-a", " cg-gone "))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("Consumer group not found: cg-gone");
+    }
+
 
     @Test
     void resetOffsetShouldRejectBlankTopicBeforeProviderResolution() {
@@ -879,7 +1365,7 @@ class MetadataServiceTest {
         when(apacheProvider.listConsumerGroups("instance-a", "orders"))
                 .thenReturn(List.of(stale, unknownLag, lowLag, highLag));
 
-        String csv = metadataService.exportConsumerGroups("instance-a", " orders ", "Pop",
+        String csv = metadataService.exportConsumerGroups("instance-a", null, " orders ", "Pop",
                 List.of("orders-low", "orders-high", "orders-unknown"));
 
         assertThat(csv).contains("\"Name\",\"Namespace\",\"Cluster ID\"");
@@ -902,7 +1388,7 @@ class MetadataServiceTest {
         when(apacheProvider.listConsumerGroups("instance-a", null))
                 .thenReturn(List.of(unavailable, confirmedOffline));
 
-        String csv = metadataService.exportConsumerGroups("instance-a", null, null, List.of());
+        String csv = metadataService.exportConsumerGroups("instance-a", null, null, null, List.of());
 
         // The -1 sentinel must not reach the export, while a confirmed zero still exports as 0.
         assertThat(csv).contains("\"orders-unavailable\",\"orders\",\"cluster-a\",\"Pop\",\"CLUSTERING\",\"unknown\"");
@@ -914,9 +1400,24 @@ class MetadataServiceTest {
         ConsumerGroupVO group = consumerGroup("orders-cg", "=formula", 10, SubscriptionMode.Push);
         when(apacheProvider.listConsumerGroups("instance-a", null)).thenReturn(List.of(group));
 
-        String csv = metadataService.exportConsumerGroups("instance-a", null, null, List.of());
+        String csv = metadataService.exportConsumerGroups("instance-a", null, null, null, List.of());
 
         assertThat(csv).contains("\"'=formula\"");
+    }
+
+    @Test
+    void exportConsumerGroupsShouldApplyInstanceClusterFilter() {
+        ConsumerGroupVO clusterAGroup = consumerGroup("group-a", "orders", 0, SubscriptionMode.Push);
+        clusterAGroup.setClusterId("cluster-a");
+        ConsumerGroupVO clusterBGroup = consumerGroup("group-b", "orders", 0, SubscriptionMode.Push);
+        clusterBGroup.setClusterId("cluster-b");
+        when(apacheProvider.listConsumerGroups("instance-a", null))
+                .thenReturn(List.of(clusterAGroup, clusterBGroup));
+
+        String csv = metadataService.exportConsumerGroups("instance-a", "cluster-a", null, null, List.of());
+
+        assertThat(csv).contains("\"group-a\"").doesNotContain("\"group-b\"");
+        verify(apacheProvider).listConsumerGroups("instance-a", null);
     }
 
     @Test
@@ -998,6 +1499,36 @@ class MetadataServiceTest {
                 .hasMessage("topic name is required")
                 .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(400));
 
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void previewResetOffsetShouldRejectForeignGroupBeforeProviderAccess() {
+        doThrow(new BusinessException(409, "Resource belongs to another instance"))
+                .when(ownershipGuard).checkOwnerInDomain(any(), eq(new ResourceOwnershipGuard.Resource(
+                        ResourceOwnershipGuard.Kind.GROUP, "cg-orders")), eq(true));
+
+        assertThatThrownBy(() -> metadataService.previewResetOffset(
+                "instance-a", "cg-orders", 1784246400000L, "orders"))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("Resource belongs to another instance")
+                .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(409));
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void previewResetOffsetShouldRejectForeignTopicBeforeProviderAccess() {
+        when(ownershipGuard.checkOwnerInDomain(any(), eq(new ResourceOwnershipGuard.Resource(
+                ResourceOwnershipGuard.Kind.GROUP, "cg-orders")), eq(true))).thenReturn(null);
+        doThrow(new BusinessException(409, "Resource belongs to another instance"))
+                .when(ownershipGuard).checkOwnerInDomain(any(), eq(new ResourceOwnershipGuard.Resource(
+                        ResourceOwnershipGuard.Kind.TOPIC, "orders")), eq(true));
+
+        assertThatThrownBy(() -> metadataService.previewResetOffset(
+                "instance-a", "cg-orders", 1784246400000L, "orders"))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("Resource belongs to another instance")
+                .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(409));
         verifyNoInteractions(apacheProvider);
     }
 

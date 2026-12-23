@@ -18,6 +18,10 @@
 package org.apache.rocketmq.studio.provider.apache;
 
 import jakarta.annotation.PreDestroy;
+import org.apache.rocketmq.client.exception.MQBrokerException;
+import org.apache.rocketmq.client.exception.MQClientException;
+import org.apache.rocketmq.remoting.exception.RemotingException;
+import org.apache.rocketmq.tools.admin.MQAdminExt;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.remoting.netty.NettyClientConfig;
 import org.apache.rocketmq.remoting.netty.NettyRemotingClient;
@@ -32,6 +36,7 @@ import org.apache.rocketmq.remoting.protocol.header.GetConsumerRunningInfoReques
 import org.apache.rocketmq.studio.cluster.broker.MqAdminExtFactory;
 import org.apache.rocketmq.studio.cluster.broker.RuntimeAdminClientResolver;
 import org.apache.rocketmq.studio.common.util.MqResponseCodes;
+import org.apache.rocketmq.studio.common.exception.BusinessException;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -139,21 +144,42 @@ public class ProxyConsumerResolver {
      * answer, letting the caller fall back to the broker for directly connected clients.
      */
     public ConsumerRunningInfo resolveConsumerRunningInfo(String instanceId, String group, String clientId) {
-        for (String addr : discoverProxyAddresses(instanceId)) {
+        return resolveConsumerRunningInfoStatus(instanceId, group, clientId).runningInfo();
+    }
+
+    public ConsumerRunningInfoResolution resolveConsumerRunningInfoStatus(
+            String instanceId, String group, String clientId) {
+        ProxyAddressResolution discovery = discoverProxyAddressesStatus(instanceId);
+        if (!discovery.available()) {
+            return ConsumerRunningInfoResolution.unavailable();
+        }
+        boolean queryUnavailable = false;
+        for (String addr : discovery.addresses()) {
             try {
-                ConsumerRunningInfo runningInfo = queryProxyRunningInfo(addr, group, clientId);
-                if (runningInfo != null) {
-                    return runningInfo;
+                ConsumerRunningInfoResolution result = queryProxyRunningInfoStatus(addr, group, clientId);
+                if (result.runningInfo() != null) {
+                    return result;
                 }
+                queryUnavailable |= !result.available();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new BusinessException(503, "Consumer stack query interrupted");
             } catch (Exception e) {
+                queryUnavailable = true;
                 log.debug("Proxy consumer running info query failed for {}/{} via {}: {}",
                         group, clientId, addr, e.getMessage());
             }
         }
-        return null;
+        return queryUnavailable ? ConsumerRunningInfoResolution.unavailable()
+                : ConsumerRunningInfoResolution.available(null);
     }
 
     ConsumerRunningInfo queryProxyRunningInfo(String proxyAddr, String group, String clientId) throws Exception {
+        return queryProxyRunningInfoStatus(proxyAddr, group, clientId).runningInfo();
+    }
+
+    private ConsumerRunningInfoResolution queryProxyRunningInfoStatus(
+            String proxyAddr, String group, String clientId) throws Exception {
         GetConsumerRunningInfoRequestHeader header = new GetConsumerRunningInfoRequestHeader();
         header.setConsumerGroup(group);
         header.setClientId(clientId);
@@ -163,14 +189,19 @@ public class ProxyConsumerResolver {
         RemotingCommand response =
                 remotingClient().invokeSync(proxyAddr, request, PROXY_RUNNING_INFO_TIMEOUT_MILLIS);
         if (response == null) {
-            return null;
+            return ConsumerRunningInfoResolution.unavailable();
+        }
+        if (response.getCode() == ResponseCode.CONSUMER_NOT_ONLINE) {
+            return ConsumerRunningInfoResolution.available(null);
         }
         if (response.getCode() != ResponseCode.SUCCESS || response.getBody() == null) {
             log.info("Proxy {} cannot report running info for {}/{}: code={} remark={}",
                     proxyAddr, group, clientId, response.getCode(), response.getRemark());
-            return null;
+            return ConsumerRunningInfoResolution.unavailable();
         }
-        return ConsumerRunningInfo.decode(response.getBody(), ConsumerRunningInfo.class);
+        ConsumerRunningInfo info = ConsumerRunningInfo.decode(response.getBody(), ConsumerRunningInfo.class);
+        return info == null ? ConsumerRunningInfoResolution.unavailable()
+                : ConsumerRunningInfoResolution.available(info);
     }
 
     List<String> discoverProxyAddresses(String instanceId) {
@@ -183,22 +214,10 @@ public class ProxyConsumerResolver {
         if (cached != null && cached.expiresAtMillis() > System.currentTimeMillis()) {
             return ProxyAddressResolution.available(cached.addresses());
         }
-        Set<String> ips = new LinkedHashSet<>();
+        List<String> addresses;
         try {
-            executeAdmin(instanceId, admin -> {
-                ConsumerConnection connection = admin.examineConsumerConnectionInfo(HEARTBEAT_SYNCER_CONSUMER_GROUP);
-                if (connection != null && connection.getConnectionSet() != null) {
-                    for (Connection conn : connection.getConnectionSet()) {
-                        String clientAddr = conn.getClientAddr();
-                        if (clientAddr == null || clientAddr.isBlank()) {
-                            continue;
-                        }
-                        int separator = clientAddr.lastIndexOf(':');
-                        ips.add(separator > 0 ? clientAddr.substring(0, separator) : clientAddr);
-                    }
-                }
-                return null;
-            });
+            addresses = executeAdmin(instanceId, admin -> toProxyRemotingAddresses(
+                    admin.examineConsumerConnectionInfo(HEARTBEAT_SYNCER_CONSUMER_GROUP)));
         } catch (Exception e) {
             if (MqResponseCodes.hasResponseCode(e, ResponseCode.CONSUMER_NOT_ONLINE, ResponseCode.TOPIC_NOT_EXIST)) {
                 // A known absent heartbeat-syncer group means no proxy address is currently observable.
@@ -208,7 +227,6 @@ public class ProxyConsumerResolver {
             log.debug("Proxy discovery via heartbeat syncer failed for instance {}: {}", instanceId, e.getMessage());
             return ProxyAddressResolution.unavailable();
         }
-        List<String> addresses = ips.stream().map(ip -> ip + ":" + PROXY_REMOTING_PORT).toList();
         proxyAddressCache.put(cacheKey, new CachedProxyAddresses(addresses, System.currentTimeMillis() + PROXY_ADDRESS_CACHE_TTL_MILLIS));
         return ProxyAddressResolution.available(addresses);
     }
@@ -218,6 +236,34 @@ public class ProxyConsumerResolver {
             return runtimeAdminClientResolver.execute(instanceId, action);
         }
         return adminFactory.execute(properties.getNamesrvAddr(), null, action);
+    }
+
+    /**
+     * Discovers proxies through a broker in the selected topology, using the caller's pooled
+     * admin (and credentials). Callers cache this only within their current inventory request;
+     * the legacy instance cache must not mix NameServers or clusters with identical group names.
+     */
+    List<String> discoverProxyAddresses(MQAdminExt admin, String brokerAddress)
+            throws MQClientException, MQBrokerException, RemotingException, InterruptedException {
+        return toProxyRemotingAddresses(
+                admin.examineConsumerConnectionInfo(HEARTBEAT_SYNCER_CONSUMER_GROUP, brokerAddress));
+    }
+
+    private static List<String> toProxyRemotingAddresses(ConsumerConnection syncer) {
+        if (syncer == null || syncer.getConnectionSet() == null) {
+            return List.of();
+        }
+        Set<String> addresses = new LinkedHashSet<>();
+        for (Connection connection : syncer.getConnectionSet()) {
+            String clientAddr = connection == null ? null : connection.getClientAddr();
+            if (clientAddr == null || clientAddr.isBlank()) {
+                continue;
+            }
+            int separator = clientAddr.lastIndexOf(':');
+            addresses.add((separator > 0 ? clientAddr.substring(0, separator) : clientAddr)
+                    + ":" + PROXY_REMOTING_PORT);
+        }
+        return List.copyOf(addresses);
     }
 
     private NettyRemotingClient remotingClient() {
@@ -251,6 +297,16 @@ public class ProxyConsumerResolver {
     public record ConsumerConnectionResolution(ConsumerConnection connection, boolean available) {
         static ConsumerConnectionResolution available(ConsumerConnection connection) { return new ConsumerConnectionResolution(connection, true); }
         static ConsumerConnectionResolution unavailable() { return new ConsumerConnectionResolution(null, false); }
+    }
+
+    public record ConsumerRunningInfoResolution(ConsumerRunningInfo runningInfo, boolean available) {
+        static ConsumerRunningInfoResolution available(ConsumerRunningInfo runningInfo) {
+            return new ConsumerRunningInfoResolution(runningInfo, true);
+        }
+
+        static ConsumerRunningInfoResolution unavailable() {
+            return new ConsumerRunningInfoResolution(null, false);
+        }
     }
 
     private record ProxyAddressResolution(List<String> addresses, boolean available) {

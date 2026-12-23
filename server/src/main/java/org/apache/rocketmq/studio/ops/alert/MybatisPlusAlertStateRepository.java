@@ -29,11 +29,12 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Repository;
 import org.springframework.util.StringUtils;
 
+import java.time.DateTimeException;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Optional;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -132,8 +133,19 @@ public class MybatisPlusAlertStateRepository implements AlertStateRepository {
     }
 
     private static AlertRuleRuntimeVO toRuntime(RmqAlertState entity, AlertRuleVO rule) {
-        LocalDateTime next = entity.getLastNotifiedAt() == null || rule == null ? null
-                : entity.getLastNotifiedAt().plus(AlertRuleDuration.parse(rule.getReminderInterval()));
+        // The state machine only emits REMINDER while FIRING with a positive interval; ACKED and
+        // RESOLVED states keep lastNotifiedAt without ever reminding again. Report nextReminderAt
+        // only for those states, instead of fabricating one for every state that ever notified.
+        LocalDateTime next = null;
+        if (rule != null && entity.getLastNotifiedAt() != null
+                && AlertStateStatus.FIRING.name().equals(entity.getStatus())) {
+            Duration interval = AlertRuleDuration.parse(rule.getReminderInterval());
+            if (!interval.isZero() && !interval.isNegative()) {
+                // A valid Duration can exceed LocalDateTime's range. The state machine never reaches its
+                // elapsed-time comparison for such an interval either, so project no reminder at all.
+                next = plusWithinRange(entity.getLastNotifiedAt(), interval);
+            }
+        }
         return AlertRuleRuntimeVO.builder().ruleId(entity.getRuleId()).fingerprint(entity.getFingerprint())
                 .status(AlertStateStatus.valueOf(entity.getStatus())).consecutiveHits(entity.getConsecutiveHits() == null ? 0 : entity.getConsecutiveHits())
                 .currentValue(entity.getCurrentValue()).lastNotifiedAt(entity.getLastNotifiedAt()).nextReminderAt(next).build();
@@ -144,21 +156,10 @@ public class MybatisPlusAlertStateRepository implements AlertStateRepository {
         if (activeStates.isEmpty()) {
             return Map.of();
         }
-        Set<Long> ruleIds = activeStates.stream().map(RmqAlertState::getRuleId).collect(Collectors.toSet());
-        Set<String> fingerprints = activeStates.stream().map(RmqAlertState::getFingerprint).collect(Collectors.toSet());
-        Set<AlertStateKey> activeKeys = activeStates.stream()
-                .map(state -> new AlertStateKey(state.getRuleId(), state.getFingerprint()))
-                .collect(Collectors.toCollection(HashSet::new));
-        return alertMapper.selectList(new QueryWrapper<RmqSystemAlert>()
-                        .in("rule_id", ruleIds)
-                        .in("fingerprint", fingerprints)
-                        .eq("domain", scope.domain().name())
-                        .eq("instance_id", scope.instanceId())
-                        .orderByDesc("time", "id"))
+        return alertMapper.selectLatestMetadata(scope.domain().name(), scope.instanceId(), activeStates)
                 .stream()
-                .filter(alert -> activeKeys.contains(new AlertStateKey(alert.getRuleId(), alert.getFingerprint())))
                 .collect(Collectors.toMap(alert -> new AlertStateKey(alert.getRuleId(), alert.getFingerprint()),
-                        alert -> alert, (latest, ignored) -> latest));
+                        alert -> alert));
     }
 
     private Optional<ActiveAlertState> toActiveState(RmqAlertState state, RmqSystemAlert alert) {
@@ -197,6 +198,15 @@ public class MybatisPlusAlertStateRepository implements AlertStateRepository {
 
     private static Instant toInstant(LocalDateTime value) {
         return value == null ? null : value.toInstant(ZoneOffset.UTC);
+    }
+
+    /** Adds an interval that may exceed the representable range, yielding {@code null} instead of throwing. */
+    private static LocalDateTime plusWithinRange(LocalDateTime from, Duration interval) {
+        try {
+            return from.plus(interval);
+        } catch (DateTimeException overflow) {
+            return null;
+        }
     }
 
     private static Map<String, String> readLabels(String labelsJson) {

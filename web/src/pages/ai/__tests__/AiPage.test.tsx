@@ -21,6 +21,7 @@ import userEvent from '@testing-library/user-event';
 import { App } from 'antd';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { LangProvider } from '../../../i18n/LangContext';
+import { LANGUAGE_STORAGE_KEY } from '../../../i18n/languagePreference';
 import { attachRunStream, executeTool, listTools, openRunStream } from '../../../api/ai';
 import {
   createConversation,
@@ -36,10 +37,14 @@ import type {
   TimelineItem,
 } from '../../../api/aiEvents';
 import { listClusters, type ClusterInfo } from '../../../api/cluster';
-import { getLlmConfig, getLlmModels } from '../../../api/llm';
+import type { Instance } from '../../../api/instance';
+import { getLlmConfig, getLlmModels, type LlmConfig } from '../../../api/llm';
+import { listInstances } from '../../../services/instanceService';
 import useAuthStore from '../../../stores/authStore';
 import { useEngineStore } from '../../../stores/engineStore';
 import AiPage from '../index';
+import { COMPOSER_DRAFT_STORAGE_KEY } from '../hooks/useComposerDraft';
+import HomePage from '../../home';
 
 /**
  * The page shell, end to end: route param in, hooks wired, `ChatThread` + `Composer` out.
@@ -72,6 +77,9 @@ vi.mock('../../../api/aiConversations', () => ({
   getConversationTimeline: vi.fn(),
   listConversations: vi.fn(),
   stopRun: vi.fn(),
+  // The page asks for follow-up chips once a transcript tail is idle; the suite never asserts on
+  // them, so the default answer is "nothing to suggest".
+  suggestFollowups: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock('../../../api/llm', () => ({
@@ -83,8 +91,15 @@ vi.mock('../../../api/cluster', () => ({
   listClusters: vi.fn(),
 }));
 
+vi.mock('../../../services/instanceService', () => ({
+  listInstances: vi.fn(),
+}));
+
 vi.mock('../../../stores/dataModeStore', () => ({
-  useDataModeStore: (selector: (state: typeof dataModeMocks) => unknown) => selector(dataModeMocks),
+  useDataModeStore: Object.assign(
+    (selector: (state: typeof dataModeMocks) => unknown) => selector(dataModeMocks),
+    { getState: () => dataModeMocks },
+  ),
 }));
 
 beforeAll(() => {
@@ -117,6 +132,9 @@ const NavProbe = () => {
       <button type="button" onClick={() => navigate('/ai/c/7')}>
         probe-conversation
       </button>
+      <button type="button" onClick={() => navigate('/')}>
+        probe-home
+      </button>
     </div>
   );
 };
@@ -142,6 +160,14 @@ const renderRouted = (path: string, state?: unknown) =>
           <NavProbe />
           <LocationProbe />
           <Routes>
+            <Route
+              path="/"
+              element={
+                <button type="button" onClick={() => useEngineStore.getState().setEngine('qoder')}>
+                  choose-qoder
+                </button>
+              }
+            />
             <Route path="/ai" element={<AiPage />} />
             <Route path="/ai/c/:conversationId" element={<AiPage />} />
           </Routes>
@@ -234,8 +260,27 @@ describe('AiPage', () => {
       stopReason: 'USER_STOP',
     });
     vi.mocked(listClusters).mockResolvedValue([]);
+    vi.mocked(listInstances).mockResolvedValue([]);
     vi.mocked(listTools).mockResolvedValue([]);
   });
+
+  it.each([new Error('timeline unavailable'), {}])(
+    'offers recovery for a failed timeline load: %s',
+    async (failure) => {
+      vi.mocked(getConversationTimeline).mockRejectedValueOnce(failure);
+      renderRouted('/ai/c/7');
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('会话记录加载失败');
+      expect(screen.queryByTestId('ai-welcome-starters')).not.toBeInTheDocument();
+      vi.mocked(getConversationTimeline).mockResolvedValue(
+        timelinePage([item(1, { type: 'user', text: 'recovered transcript' })]),
+      );
+      await userEvent.setup().click(within(alert).getByRole('button', { name: /重\s*试/ }));
+      expect(await screen.findByText('recovered transcript')).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(getConversationTimeline).toHaveBeenLastCalledWith(7, { after: 0, limit: 200 });
+    },
+  );
 
   it('rendersThePersistedTimelineOnAColdLoadTest', async () => {
     vi.mocked(getConversationTimeline).mockResolvedValue(
@@ -310,6 +355,72 @@ describe('AiPage', () => {
     expect(screen.getByTestId('ai-send-stop-button')).toHaveAttribute('data-state', 'send');
   });
 
+  it('doesNotCountPersistedCopiesOfVisibleLiveMessagesAsUnreadTest', async () => {
+    const existing = [
+      { ...item(1, { type: 'user', text: 'earlier question' }, 40), turn: 1 },
+      { ...item(2, { type: 'text', text: 'earlier answer' }, 40), turn: 1 },
+      { ...item(3, { type: 'run_status', status: 'COMPLETED' }, 40), turn: 1 },
+    ];
+    vi.mocked(getConversationTimeline).mockResolvedValue(timelinePage(existing));
+    let finishRun!: () => void;
+    const active = new Promise<void>((resolve) => {
+      finishRun = resolve;
+    });
+    vi.mocked(openRunStream).mockImplementation(async (_cid, _request, handlers) => {
+      handlers.onEvent({
+        type: 'run_started',
+        runId: 41,
+        conversationId: 7,
+        title: 'current question',
+        turn: 2,
+      });
+      handlers.onEvent({ type: 'text_delta', content: 'current answer' });
+      await active;
+      handlers.onEvent({ type: 'run_finished', runId: 41, status: 'COMPLETED', durationMs: 12 });
+    });
+    renderRouted('/ai/c/7');
+    expect(await screen.findByText('earlier answer')).toBeInTheDocument();
+    const input = await typeAndWaitForReady('current question');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(await screen.findByText('current answer')).toBeInTheDocument();
+    expect(screen.getByText('current question')).toBeInTheDocument();
+
+    // Read earlier history after both live messages have already been seen.
+    const scroller = screen.getByTestId('ai-thread-scroll');
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 200 },
+      scrollTop: { configurable: true, writable: true, value: 200 },
+    });
+    fireEvent.scroll(scroller);
+    expect(screen.getByTestId('ai-thread-jump-to-latest')).toBeInTheDocument();
+    expect(screen.queryByTestId('ai-thread-unread')).not.toBeInTheDocument();
+
+    let finishHistory!: (page: AiTimelineVO) => void;
+    vi.mocked(getConversationTimeline).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishHistory = resolve;
+      }),
+    );
+    await act(async () => finishRun());
+    await waitFor(() => expect(getConversationTimeline).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId('ai-thread-unread')).not.toBeInTheDocument();
+    await act(async () =>
+      finishHistory(
+        timelinePage([
+          ...existing,
+          { ...item(4, { type: 'user', text: 'current question' }), turn: 2 },
+          { ...item(5, { type: 'text', text: 'current answer' }), turn: 2 },
+          { ...item(6, { type: 'run_status', status: 'COMPLETED' }), turn: 2 },
+        ]),
+      ),
+    );
+    await waitFor(() => expect(screen.getAllByText('current answer')).toHaveLength(1));
+    expect(screen.getAllByText('current question')).toHaveLength(1);
+    expect(screen.getByTestId('ai-send-stop-button')).toHaveAttribute('data-state', 'send');
+    expect(screen.queryByTestId('ai-thread-unread')).not.toBeInTheDocument();
+  });
+
   it('attachesToTheStillRunningRunAfterNavigatingAwayAndBackTest', async () => {
     const user = userEvent.setup();
     vi.mocked(openRunStream).mockImplementation(
@@ -364,6 +475,47 @@ describe('AiPage', () => {
     expect(attachRunStream).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['unchanged', 'typed', 'cleared', 'template'])(
+    'preservesNewerDraftAfterConversationCreationFailsTest: %s',
+    async (edit) => {
+      let rejectCreation!: (error: Error) => void;
+      vi.mocked(createConversation).mockReturnValueOnce(
+        new Promise<AiConversationVO>((_resolve, reject) => {
+          rejectCreation = reject;
+        }),
+      );
+      const user = userEvent.setup({ pointerEventsCheck: 0 });
+      renderPage();
+      const input = await typeAndWaitForReady('original question');
+      await user.click(screen.getByTestId('ai-send-stop-button'));
+      await waitFor(() => expect(createConversation).toHaveBeenCalledTimes(1));
+      expect(input).toHaveValue('');
+
+      let expected = 'original question';
+      if (edit === 'typed' || edit === 'cleared') {
+        await user.type(input, 'new unsent draft');
+        expected = 'new unsent draft';
+        if (edit === 'cleared') {
+          await user.clear(input);
+          expected = '';
+        }
+      } else if (edit === 'template') {
+        await user.click(screen.getByRole('button', { name: '模板' }));
+        const dialog = await screen.findByRole('dialog', { name: 'Prompt 模板' });
+        await user.click(within(dialog).getAllByRole('button', { name: /使\s*用/ })[0]);
+        expected = (input as HTMLTextAreaElement).value;
+        expect(expected).toContain('请诊断当前 RocketMQ 实例中的消费延迟问题');
+      }
+
+      await act(async () => rejectCreation(new Error('conversation creation failed')));
+      expect(await screen.findByText('conversation creation failed')).toBeInTheDocument();
+      expect(input).toHaveValue(expected);
+      expect(sessionStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)).toBe(expected || null);
+      expect(readProbeLocation().pathname).toBe('/ai');
+      expect(openRunStream).not.toHaveBeenCalled();
+    },
+  );
+
   it('surfacesTheServerRejectionOfADoubleSendTest', async () => {
     vi.mocked(openRunStream).mockRejectedValue(
       Object.assign(new Error('该会话已有正在进行的回答'), {
@@ -415,6 +567,104 @@ describe('AiPage', () => {
     // the neutral InfoBanner treatment, never a coloured antd Alert.
     expect(banner.closest('.ant-alert')).toBeNull();
     expect(document.querySelector('.ant-alert-warning')).toBeNull();
+  });
+
+  it('homeModelRemainsSelectableAfterCatalogLoadTest', async () => {
+    vi.mocked(getLlmConfig).mockResolvedValue({
+      provider: 'tongyi',
+      engine: 'http',
+      apiBase: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen-plus',
+      maxTokens: 1024,
+      temperature: 0.2,
+      enabled: true,
+      ready: true,
+    });
+    let resolveModels!: (models: Awaited<ReturnType<typeof getLlmModels>>) => void;
+    // Home fetches its catalog too: answer the first call so the home list renders,
+    // then hold the AI page's call open until the handoff model must survive it.
+    vi.mocked(getLlmModels)
+      .mockResolvedValueOnce({ status: 0, source: 'provider', data: [{ id: 'qwen4-max' }] })
+      .mockReturnValue(
+        new Promise((resolve) => {
+          resolveModels = resolve;
+        }),
+      );
+    vi.mocked(openRunStream).mockResolvedValue(undefined);
+    useEngineStore.setState({ engine: 'http' });
+    const user = userEvent.setup();
+    render(
+      <App>
+        <LangProvider>
+          <MemoryRouter initialEntries={['/']}>
+            <LocationProbe />
+            <Routes>
+              <Route path="/" element={<HomePage />} />
+              <Route path="/ai" element={<AiPage />} />
+              <Route path="/ai/c/:conversationId" element={<AiPage />} />
+            </Routes>
+          </MemoryRouter>
+        </LangProvider>
+      </App>,
+    );
+
+    await screen.findByText('qwen4-max');
+    const homeSelector = screen.getByRole('combobox', { name: '模型名称' });
+    await user.click(homeSelector);
+    // Home appends the configured model after its fixed list; use the real
+    // selector's upward navigation from the selected first option to reach it.
+    fireEvent.keyDown(homeSelector, { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38, which: 38 });
+    await user.click(
+      await screen.findByText('qwen-plus', { selector: '.ant-select-item-option-content span' }),
+    );
+    await waitFor(() => expect(homeSelector.closest('.ant-select')).toHaveTextContent('qwen-plus'));
+    await user.type(
+      screen.getByPlaceholderText('向 RocketMQ Bot 提问，全程加密、安全、可信'),
+      '查看集群状态{Enter}',
+    );
+    await waitFor(() => expect(readProbeLocation().pathname).toBe('/ai/c/7'));
+    await waitFor(() => expect(getLlmModels).toHaveBeenCalled());
+
+    // The saved-provider service test permits qwen-plus, while its actual Tongyi
+    // catalog contains these twelve IDs rather than the configured model.
+    await act(async () =>
+      resolveModels({
+        status: 0,
+        source: 'builtin',
+        data: [
+          'qwen3.8-max',
+          'qwen3.7-max',
+          'qwen3.7-plus',
+          'gpt-5',
+          'gpt-5.1',
+          'claude-fable-5',
+          'claude-opus-5',
+          'claude-sonnet-5',
+          'deepseek-v4-pro',
+          'deepseek-v4-flash',
+          'MiniMax-M2.5',
+          'glm-5.2',
+        ].map((id) => ({ id })),
+      }),
+    );
+    await waitFor(() => expect(openRunStream).toHaveBeenCalledTimes(1));
+    expect(openRunStream).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({ model: 'qwen-plus' }),
+      expect.anything(),
+      expect.anything(),
+    );
+    const selector = screen.getByRole('combobox', { name: '模型名称' });
+    await user.click(selector);
+    await user.click(
+      await screen.findByText('qwen3.8-max', { selector: '.ant-select-item-option-content span' }),
+    );
+    await user.click(selector);
+    await user.click(
+      await screen.findByText('qwen-plus', { selector: '.ant-select-item-option-content span' }),
+    );
+    expect(selector.closest('.ant-select')).toHaveTextContent('qwen-plus');
+    expect(openRunStream).toHaveBeenCalledTimes(1);
   });
 
   it('handsOffTheHomePageDraftIntoANewConversationAndAutoSendsItExactlyOnceTest', async () => {
@@ -502,6 +752,137 @@ describe('AiPage', () => {
     expect(openRunStream).not.toHaveBeenCalled();
   });
 
+  it('preservesTheNewEnginePreferenceWhenAnUnmountedRuntimeLoadCompletesTest', async () => {
+    let resolveConfig!: (value: LlmConfig) => void;
+    vi.mocked(getLlmConfig).mockReturnValueOnce(
+      new Promise<LlmConfig>((resolve) => {
+        resolveConfig = resolve;
+      }),
+    );
+    const user = userEvent.setup();
+    renderPage();
+    expect(getLlmConfig).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'probe-home' }));
+    expect(readProbeLocation().pathname).toBe('/');
+    await user.click(screen.getByRole('button', { name: 'choose-qoder' }));
+
+    await act(async () => {
+      resolveConfig({
+        provider: 'openai',
+        engine: 'http',
+        apiBase: 'https://example.invalid',
+        model: 'gpt-test',
+        maxTokens: 1024,
+        temperature: 0,
+        enabled: true,
+        ready: true,
+      });
+    });
+
+    expect(useEngineStore.getState().engine).toBe('qoder');
+    expect(JSON.parse(localStorage.getItem('rocketmq-studio-agent-engine')!)).toMatchObject({
+      state: { engine: 'qoder' },
+    });
+    expect(getLlmModels).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { fromHome: false, lang: 'zh', title: 'AI 对话历史' },
+    { fromHome: true, lang: 'zh', title: 'AI 对话历史' },
+    { fromHome: false, lang: 'en', title: 'AI conversation history' },
+    { fromHome: true, lang: 'en', title: 'AI conversation history' },
+  ])(
+    'doesNotLoadRealConversationHistoryInMockModeTest ($lang, route intent: $fromHome)',
+    async ({ fromHome, lang, title }) => {
+      dataModeMocks.useMock = true;
+      localStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
+      vi.mocked(listConversations).mockResolvedValue({
+        items: [CONVERSATION_7],
+        total: 1,
+        page: 1,
+        size: 20,
+      });
+      renderPage(fromHome ? { historyIntent: 'open' } : undefined);
+      if (!fromHome) {
+        await userEvent.setup().click(screen.getByRole('button', { name: title }));
+      }
+      const dialog = await screen.findByRole('dialog', { name: title });
+      await act(async () => {});
+
+      expect(listConversations).not.toHaveBeenCalled();
+      expect(within(dialog).queryByTestId('ai-conversation-link-7')).not.toBeInTheDocument();
+      expect(within(dialog).queryByTestId('ai-conversation-page-delete')).not.toBeInTheDocument();
+      expect(within(dialog).getByTestId('ai-mock-history-disabled')).toHaveTextContent(
+        lang === 'zh'
+          ? 'Mock 模式不加载或修改已保存的 AI 会话，请切换到真实数据模式后使用。'
+          : 'Saved AI conversations are not loaded or changed in mock mode; switch to real data mode to use them.',
+      );
+    },
+  );
+
+  it('doesNotReadOrAttachARealConversationDeepLinkInMockModeTest', async () => {
+    dataModeMocks.useMock = true;
+    vi.mocked(getConversationTimeline).mockResolvedValue(
+      timelinePage([item(1, { type: 'text', text: 'real conversation content' })], {
+        id: 41,
+        status: 'RUNNING',
+      }),
+    );
+    vi.mocked(attachRunStream).mockReturnValue(new Promise(() => {}));
+    renderRouted('/ai/c/7');
+    await screen.findByTestId('ai-mock-disabled');
+    await act(async () => {});
+
+    expect.soft(getConversationTimeline).not.toHaveBeenCalled();
+    expect.soft(attachRunStream).not.toHaveBeenCalled();
+    expect(screen.queryByText('real conversation content')).not.toBeInTheDocument();
+    expect(screen.getByTestId('ai-send-stop-button')).toHaveAttribute('data-state', 'send');
+    expect(stopRun).not.toHaveBeenCalled();
+  });
+
+  it.each(['/ai', '/ai/c/7'])(
+    'keepsTheHomeDraftWithoutCreatingARealConversationInMockModeTest (%s)',
+    async (path) => {
+      dataModeMocks.useMock = true;
+      renderRouted(path, { prompt: 'Keep this mock draft', mode: 'diagnose', enhance: true });
+      await waitFor(() => expect(readProbeLocation().state).toBeNull());
+
+      expect.soft(createConversation).not.toHaveBeenCalled();
+      expect.soft(listInstances).not.toHaveBeenCalled();
+      expect.soft(openRunStream).not.toHaveBeenCalled();
+      expect.soft(readProbeLocation().pathname).toBe(path);
+      expect(screen.getByPlaceholderText(PLACEHOLDER)).toHaveValue('Keep this mock draft');
+      expect(sessionStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)).toBe('Keep this mock draft');
+    },
+  );
+
+  it('onlySendsTheRetainedMockDraftAfterManualSubmitInRealModeTest', async () => {
+    dataModeMocks.useMock = true;
+    const view = renderPage({ prompt: 'Submit this after switching to real mode' });
+    await waitFor(() => expect(readProbeLocation().state).toBeNull());
+    expect(createConversation).not.toHaveBeenCalled();
+    view.unmount();
+
+    // MainLayout changes modes with a full reload. The draft survives it locally, but its
+    // consumed route state must not silently turn that reload into a live backend operation.
+    dataModeMocks.useMock = false;
+    vi.mocked(openRunStream).mockReturnValue(new Promise(() => {}));
+    renderPage();
+    await waitFor(() => expect(getLlmModels).toHaveBeenCalled());
+    const input = screen.getByPlaceholderText(PLACEHOLDER);
+    expect(input).toHaveValue('Submit this after switching to real mode');
+    expect(createConversation).not.toHaveBeenCalled();
+    expect(openRunStream).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(openRunStream).toHaveBeenCalledTimes(1));
+    expect(createConversation).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(openRunStream).mock.calls[0][1].message).toBe(
+      'Submit this after switching to real mode',
+    );
+  });
+
   it('doesNotLoadTheLlmRuntimeInMockModeAndDisablesTheComposerTest', async () => {
     dataModeMocks.useMock = true;
     const user = userEvent.setup();
@@ -517,6 +898,7 @@ describe('AiPage', () => {
 
     await user.click(screen.getByRole('button', { name: '工具' }));
     await waitFor(() => expect(listClusters).not.toHaveBeenCalled());
+    expect(listInstances).not.toHaveBeenCalled();
     expect(listTools).not.toHaveBeenCalled();
   });
 
@@ -531,6 +913,27 @@ describe('AiPage', () => {
     // Nothing ready → no send; the composer says so instead of pretending.
     expect(screen.getByTestId('ai-send-stop-button')).toBeDisabled();
   });
+
+  it.each([new Error('runtime unavailable'), {}])(
+    'offers recovery for a failed LLM runtime load: %s',
+    async (failure) => {
+      vi.mocked(getLlmConfig).mockRejectedValueOnce(failure);
+      renderPage();
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('AI 配置加载失败');
+      // The runtime never loaded, so nothing can be sent. The failure used to be a transient toast
+      // only, which left the composer looking like a page whose provider was never configured —
+      // a dead send button with nothing on the page to act on.
+      expect(screen.getByTestId('ai-send-stop-button')).toBeDisabled();
+
+      await userEvent.setup().click(within(alert).getByRole('button', { name: /重\s*试/ }));
+
+      await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+      expect(getLlmConfig).toHaveBeenCalledTimes(2);
+      expect(getLlmModels).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('appliesABuiltinPromptTemplateWithItsModeAndEnhancementSettingTest', async () => {
     vi.mocked(openRunStream).mockResolvedValue(undefined);
@@ -571,7 +974,14 @@ describe('AiPage', () => {
   it('opensTheToolPlaygroundLoadsTheCatalogAndExecutesAToolTest', async () => {
     const user = userEvent.setup();
     vi.mocked(listClusters).mockResolvedValue([
-      { id: 'cluster-a', name: 'Cluster A' } as ClusterInfo,
+      { id: 'physical-cluster-a', name: 'Physical Cluster A' } as ClusterInfo,
+    ]);
+    vi.mocked(listInstances).mockResolvedValue([
+      {
+        id: 17,
+        name: 'studio-instance-a',
+        endpoint: 'nameserver-a:9876',
+      } as Instance,
     ]);
     vi.mocked(listTools).mockResolvedValue([
       {
@@ -586,25 +996,30 @@ describe('AiPage', () => {
         permission: 'cluster:read',
       },
     ]);
-    vi.mocked(executeTool).mockResolvedValue({ instanceId: 'cluster-a', capabilities: ['GRPC'] });
+    vi.mocked(executeTool).mockResolvedValue({
+      instanceId: 'studio-instance-a',
+      capabilities: ['GRPC'],
+    });
     renderPage();
     await waitFor(() => expect(getLlmModels).toHaveBeenCalled());
 
     await user.click(screen.getByRole('button', { name: '工具' }));
     const dialog = await screen.findByRole('dialog', { name: 'AI 工具' });
-    await waitFor(() => expect(listTools).toHaveBeenCalledWith('cluster-a'));
+    await waitFor(() => expect(listInstances).toHaveBeenCalledTimes(1));
+    expect(listClusters).not.toHaveBeenCalled();
+    await waitFor(() => expect(listTools).toHaveBeenCalledWith('studio-instance-a'));
     expect(within(dialog).getByText('rmq.instance.capabilities')).toBeInTheDocument();
     expect(within(dialog).getByText('L1')).toBeInTheDocument();
 
     const toolInput = within(dialog).getByRole('textbox', { name: '工具参数 JSON' });
-    expect(toolInput).toHaveValue('{\n  "instanceId": "cluster-a"\n}');
+    expect(toolInput).toHaveValue('{\n  "instanceId": "studio-instance-a"\n}');
     await user.click(within(dialog).getByRole('button', { name: /执\s*行/ }));
 
     await waitFor(() =>
       expect(executeTool).toHaveBeenCalledWith(
         'rmq.instance.capabilities',
-        { instanceId: 'cluster-a' },
-        'cluster-a',
+        { instanceId: 'studio-instance-a' },
+        'studio-instance-a',
       ),
     );
     expect(await within(dialog).findByTestId('tool-result')).toHaveTextContent('"GRPC"');
@@ -613,7 +1028,14 @@ describe('AiPage', () => {
   it('rejectsToolInputThatIsNotAJsonObjectTest', async () => {
     const user = userEvent.setup();
     vi.mocked(listClusters).mockResolvedValue([
-      { id: 'cluster-a', name: 'Cluster A' } as ClusterInfo,
+      { id: 'physical-cluster-a', name: 'Physical Cluster A' } as ClusterInfo,
+    ]);
+    vi.mocked(listInstances).mockResolvedValue([
+      {
+        id: 17,
+        name: 'studio-instance-a',
+        endpoint: 'nameserver-a:9876',
+      } as Instance,
     ]);
     vi.mocked(listTools).mockResolvedValue([
       { name: 'rmq.topic.list', description: 'List topics.', parameters: {} },

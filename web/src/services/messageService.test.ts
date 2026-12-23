@@ -20,6 +20,7 @@ import {
   consumeMessageDirectly,
   getMessageTrace,
   listDLQGroups,
+  listDLQMessages,
   queryMessagePage,
   queryMessages,
 } from './messageService';
@@ -43,6 +44,26 @@ describe('message service mock data', () => {
     expect(second[0].properties.KEYS).toBe('order-12345');
     expect(second[0]).not.toBe(first[0]);
     expect(second[0].properties).not.toBe(first[0].properties);
+  });
+
+  it('carries the broker and queue fields the message detail panel renders Test', async () => {
+    const messages = await queryMessages({ topic: 'order-create' });
+
+    // The message contract requires all three as non-optional (web/src/api/message.ts:9-11) and
+    // MessagePage's detail panel prints `selectedMsg.brokerName ?? '-'` and
+    // `selectedMsg.queueOffset ?? '-'`, so a demo row without them shows a placeholder for a field
+    // the real endpoint fills.
+    expect(messages.length).toBeGreaterThan(0);
+    for (const message of messages) {
+      expect(message.brokerName).toBeTypeOf('string');
+      expect(message.queueId).toBeTypeOf('number');
+      expect(message.queueOffset).toBeTypeOf('number');
+    }
+
+    const [first] = await queryMessages({ msgId: 'AC1E0A6400002A9F0000000001A3F2B1' });
+    expect(first.brokerName).toBe('broker-a');
+    expect(first.queueId).toBe(0);
+    expect(first.queueOffset).toBe(1024);
   });
 
   it('filters mock topic queries by the selected store-time range', async () => {
@@ -116,5 +137,54 @@ describe('message service mock data', () => {
     const all = await listDLQGroups('instance-1', undefined, 1, 1);
     expect(all.items).toHaveLength(1);
     expect(all.total).toBeGreaterThanOrEqual(1);
+  });
+
+  it('matches the backend DLQ search with case-insensitive trimmed terms', async () => {
+    const byGroup = await listDLQGroups('instance-1', '  ORDER  ', 1, 20);
+    expect(byGroup.items.some((group) => group.groupName === 'cg-order-processor')).toBe(true);
+
+    const byTopic = await listDLQGroups('instance-1', '  %DLQ%CG-ORDER  ', 1, 20);
+    expect(byTopic.items.some((group) => group.groupName === 'cg-order-processor')).toBe(true);
+
+    const blank = await listDLQGroups('instance-1', '   ', 1, 20);
+    expect(blank.total).toBe((await listDLQGroups('instance-1')).total);
+  });
+});
+
+describe('DLQ mock pagination contract', () => {
+  it('rejects page 0 like the backend', async () => {
+    await expect(listDLQGroups('instance-1', undefined, 0, 20)).rejects.toThrow(
+      'Invalid page or pageSize',
+    );
+  });
+
+  it('rejects negative pages that would slice from the end', async () => {
+    await expect(listDLQGroups('instance-1', undefined, -1, 1)).rejects.toThrow(
+      'Invalid page or pageSize',
+    );
+  });
+
+  it('rejects pageSize above the backend cap of 100', async () => {
+    await expect(listDLQGroups('instance-1', undefined, 1, 101)).rejects.toThrow(
+      'Invalid page or pageSize',
+    );
+    await expect(
+      listDLQMessages({ instanceId: 'instance-1', groupName: 'g', page: 1, pageSize: 101 }),
+    ).rejects.toThrow('Invalid page or pageSize');
+  });
+
+  it('rejects pageSize 0 for both listing functions', async () => {
+    await expect(listDLQGroups('instance-1', undefined, 1, 0)).rejects.toThrow(
+      'Invalid page or pageSize',
+    );
+    await expect(
+      listDLQMessages({ instanceId: 'instance-1', groupName: 'g', page: 1, pageSize: 0 }),
+    ).rejects.toThrow('Invalid page or pageSize');
+  });
+
+  it('rejects page 0 for message listing', async () => {
+    await expect(
+      listDLQMessages({ instanceId: 'instance-1', groupName: 'g', page: 0, pageSize: 20 }),
+    ).rejects.toThrow('Invalid page or pageSize');
   });
 });

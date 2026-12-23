@@ -29,7 +29,7 @@ const group: DLQGroup = {
   messageCount: 3,
   lastEnqueueTime: '2026-07-17T00:00:00Z',
   retryCount: 16,
-  status: 'active',
+  status: 'ACTIVE',
 };
 
 describe('DLQ API', () => {
@@ -174,6 +174,12 @@ describe('DLQ API', () => {
     });
 
     await expect(blob.text()).resolves.toBe('xlsx');
-    expect(meta).toEqual({ truncated: true, failedQueueCount: 2, limit: 5000 });
+    expect(meta).toEqual({
+      truncated: true,
+      failedQueueCount: 2,
+      limit: 5000,
+      exportedRows: 0,
+      selectedRows: 0,
+    });
   });
 });
