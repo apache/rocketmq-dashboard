@@ -1,4 +1,19 @@
 #!/usr/bin/env python3
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Generate RocketMQ Prometheus alert rule YAML assets.
 
 Each asset is a standalone Prometheus rule file (one alert per file) covering
@@ -73,13 +88,13 @@ RULES = [
      'rate(rocketmq_broker_exception_count[5m]) > 0', "5m", "critical", "broker",
      "Broker exceptions", "Broker runtime exceptions have been observed."),
     ("rocketmq-dlq-resend-high", "RocketMQDLQResendHigh", "rocketmq-errors.rules",
-     'rate(rocketmq_dlq_resend_count[5m]) > 10', "5m", "warning", "consumer",
+     'increase(rocketmq_dlq_resend_count[5m]) > 10', "5m", "warning", "consumer",
      "DLQ resends high", "More than 10 dead-letter queue resends occurred in 5 minutes."),
     ("rocketmq-threadpool-reject", "RocketMQThreadPoolReject", "rocketmq-broker.rules",
      'increase(rocketmq_threadpool_reject_count[5m]) > 0', "5m", "critical", "broker",
      "Thread pool rejections", "The broker thread pool rejected tasks, indicating saturation."),
     ("rocketmq-jvm-gc-cpu-high", "RocketMQJVMCpuHigh", "rocketmq-broker.rules",
-     'rate(jvm_gc_pause_seconds_count[5m]) * avg(rate(jvm_gc_pause_seconds_sum[5m])) > 0.3', "5m", "warning", "broker",
+     'sum by (cluster, broker) (rate(jvm_gc_pause_seconds_sum[5m])) > 0.3', "5m", "warning", "broker",
      "JVM GC CPU high", "The broker spends more than 30% of CPU time in GC pauses."),
 ]
 

@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { useCallback, useMemo, useState, type Key } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type Key } from 'react';
 import {
   Alert,
   Button,
@@ -38,6 +38,7 @@ import { useConversationList } from '../hooks/useConversationList';
 import { formatUtcDateTime } from '../../../utils/format';
 import { tableScrollX } from '../../../utils/table';
 import ModelBadge from './ModelBadge';
+import InfoBanner from '../../../components/InfoBanner';
 
 /**
  * Server-paged conversation history.
@@ -148,6 +149,8 @@ const CHAT_MODE_KEYS = new Set(['chat', 'diagnose', 'manage', 'query']);
 
 export interface ConversationListModalProps {
   open: boolean;
+  /** Mock mode: explain why history is unavailable without mounting its live query or actions. */
+  disabled?: boolean;
   onClose: () => void;
   /** Conversation on screen; marked as current and not offered as a navigation target. */
   activeConversationId?: number | null;
@@ -163,8 +166,10 @@ export interface ConversationListModalProps {
 const ConversationListPanel = ({
   activeConversationId,
   onSelect,
-  onActiveDeleted,
-}: Omit<ConversationListModalProps, 'open' | 'onClose'>) => {
+  onDeleted,
+}: Pick<ConversationListModalProps, 'activeConversationId' | 'onSelect'> & {
+  onDeleted: (ids: readonly number[]) => boolean;
+}) => {
   const { t } = useLang();
   const list = useConversationList();
   const [selectedRowKeys, setSelectedRowKeys] = useState<Key[]>([]);
@@ -173,8 +178,19 @@ const ConversationListPanel = ({
   const deleting = deletingIds.length > 0;
   // Pulled out of `list` for the callback below: the hook returns a fresh object every render, so
   // depending on it would rebuild `columns` — and with it every cell — on each one.
-  const { items, page, setPage, reload, archived } = list;
+  const { items, reload, archived } = list;
+  const reloadRef = useRef(reload);
+  useEffect(() => {
+    reloadRef.current = reload;
+  }, [reload]);
   const rowCount = items.length;
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   /**
    * Flips the row's archived flag (PATCH) and reloads the scope: an archived conversation leaves
@@ -220,6 +236,9 @@ const ConversationListPanel = ({
         }
       }
       const deletedCount = ids.length - failed.length;
+      // The modal shell survives closing its panel and knows which conversation is
+      // active now. Notify it even when the panel was closed during deletion.
+      const activeDeleted = onDeleted(ids.filter((id) => !failed.includes(id)));
       setDeletingIds([]);
       setSelectedRowKeys((keys) => keys.filter((key) => failed.includes(Number(key))));
       if (failed.length === 0) {
@@ -231,19 +250,20 @@ const ConversationListPanel = ({
       } else {
         message.error(t('ai.list.deleteFailed'));
       }
-      if (activeConversationId != null && ids.includes(activeConversationId)) {
-        onActiveDeleted?.();
+      // Only a delete that SUCCEEDED ends the open conversation: deletion may have failed, and then
+      // the conversation is still on screen, so the caller must stay put and the list still refresh.
+      if (activeDeleted) {
         return;
       }
-      // A page emptied by the delete has to fall back one, or the pager keeps offering a page that
-      // no longer exists; `setPage` re-queries through the hook, `reload` covers every other case.
-      if (deletedCount > 0 && deletedCount >= rowCount && page > 1) {
-        setPage(page - 1);
-      } else {
-        reload();
-      }
+      // The toasts above are global — antd mounts them at document level, not inside this panel — so
+      // closing the panel mid-delete must not swallow the outcome, least of all a failure. What does
+      // belong to the panel is the refresh below: re-querying a list nobody renders any more wastes a
+      // request and drives this hook's state from a component that is already gone.
+      if (!mountedRef.current) return;
+      // Refresh today's query; the hook clamps an emptied page using the current server total.
+      reloadRef.current();
     },
-    [activeConversationId, onActiveDeleted, page, reload, rowCount, setPage, t],
+    [onDeleted, t],
   );
 
   const columns = useMemo<ColumnsType<AiConversationListItemVO>>(
@@ -345,9 +365,7 @@ const ConversationListPanel = ({
         dataIndex: 'updatedAt',
         key: 'updatedAt',
         width: COLUMN_WIDTHS.updatedAt,
-        // No zone name: it is the viewer's own and identical on every row, so it would only make
-        // this the widest column in the table to say something the reader already knows.
-        render: (updatedAt: string) => formatUtcDateTime(updatedAt, undefined, { zone: false }),
+        render: (updatedAt: string) => formatUtcDateTime(updatedAt),
       },
       {
         title: t('ai.list.columnAction'),
@@ -498,11 +516,29 @@ const ConversationListPanel = ({
 const ConversationListModal = ({
   open,
   onClose,
+  disabled = false,
   activeConversationId = null,
   onSelect,
   onActiveDeleted,
 }: ConversationListModalProps) => {
   const { t } = useLang();
+  const deletionContextRef = useRef<{
+    activeId: number | null;
+    notify: (() => void) | undefined;
+  } | null>(null);
+  useEffect(() => {
+    deletionContextRef.current = { activeId: activeConversationId, notify: onActiveDeleted };
+    return () => {
+      deletionContextRef.current = null;
+    };
+  }, [activeConversationId, onActiveDeleted]);
+
+  const handleDeleted = useCallback((ids: readonly number[]) => {
+    const context = deletionContextRef.current;
+    if (context?.activeId == null || !ids.includes(context.activeId)) return false;
+    context.notify?.();
+    return true;
+  }, []);
 
   return (
     <Modal
@@ -514,11 +550,18 @@ const ConversationListModal = ({
       width={TABLE_SCROLL_X + MODAL_BODY_PADDING + VERTICAL_SCROLLBAR_WIDTH}
       destroyOnHidden
     >
-      <ConversationListPanel
-        activeConversationId={activeConversationId}
-        onSelect={onSelect}
-        onActiveDeleted={onActiveDeleted}
-      />
+      {disabled ? (
+        <InfoBanner
+          data-testid="ai-mock-history-disabled"
+          description={t('ai.mockConversationsUnavailable')}
+        />
+      ) : (
+        <ConversationListPanel
+          activeConversationId={activeConversationId}
+          onSelect={onSelect}
+          onDeleted={handleDeleted}
+        />
+      )}
     </Modal>
   );
 };

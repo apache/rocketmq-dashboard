@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import { isMockMode } from './dataMode';
 import * as messageApi from '../api/message';
 import { sortMessagesByStoreTimeDesc } from '../api/message';
@@ -41,7 +58,7 @@ export async function queryMessages(params: MessageQuery): Promise<MessageRecord
     let result = [...mockMessages];
     if (params.topic) result = result.filter((m) => m.topic === params.topic);
     if (params.tag) result = result.filter((m) => m.tag === params.tag);
-    if (params.key) result = result.filter((m) => m.key.includes(params.key!));
+    if (params.key) result = result.filter((m) => (m.key ?? '').includes(params.key!));
     if (params.msgId) result = result.filter((m) => m.msgId === params.msgId);
     if (params.startTime !== undefined) {
       result = result.filter((m) => toStoreTimestamp(m.storeTime) >= params.startTime!);
@@ -49,7 +66,7 @@ export async function queryMessages(params: MessageQuery): Promise<MessageRecord
     if (params.endTime !== undefined) {
       result = result.filter((m) => toStoreTimestamp(m.storeTime) <= params.endTime!);
     }
-    return sortMessagesByStoreTimeDesc((result as unknown as MessageRecord[]).map(cloneMessage));
+    return sortMessagesByStoreTimeDesc(result.map(cloneMessage));
   }
   return messageApi.queryMessages(params);
 }
@@ -123,8 +140,19 @@ export async function listDLQGroups(
   pageSize = 20,
 ): Promise<DLQGroupPage> {
   if (isMockMode()) {
+    // Mirror the backend pagination contract (DLQService: page >= 1,
+    // pageSize 1..100 -> 400 "Invalid page or pageSize"): without this the
+    // mock accepts out-of-range values and a negative page slices from the
+    // end of the list.
+    if (page < 1 || pageSize < 1 || pageSize > 100) {
+      return Promise.reject(new Error('Invalid page or pageSize'));
+    }
+    const normalizedSearch = search?.trim().toLowerCase();
     const groups = (mockDLQGroups as unknown as DLQGroup[]).filter(
-      (group) => !search || group.groupName.includes(search) || group.dlqTopic.includes(search),
+      (group) =>
+        !normalizedSearch ||
+        group.groupName.toLowerCase().includes(normalizedSearch) ||
+        group.dlqTopic.toLowerCase().includes(normalizedSearch),
     );
     const from = Math.min((page - 1) * pageSize, groups.length);
     return {
@@ -173,7 +201,14 @@ export async function listDLQMessages(params: {
   pageSize?: number;
 }): Promise<DLQMessagePage> {
   if (isMockMode()) {
-    return { items: [], total: 0, page: params.page ?? 1, size: params.pageSize ?? 20 };
+    // Mirror the backend contract (DLQController @Min(1) page/pageSize,
+    // @Max(100) pageSize -> 400).
+    const page = params.page ?? 1;
+    const pageSize = params.pageSize ?? 20;
+    if (page < 1 || pageSize < 1 || pageSize > 100) {
+      return Promise.reject(new Error('Invalid page or pageSize'));
+    }
+    return { items: [], total: 0, page, size: pageSize };
   }
   return messageApi.listDLQMessages(params);
 }

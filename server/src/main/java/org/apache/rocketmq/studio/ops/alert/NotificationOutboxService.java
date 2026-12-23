@@ -2,12 +2,23 @@
  * Licensed to the Apache Software Foundation (ASF) under one or more
  * contributor license agreements.  See the NOTICE file distributed with
  * this work for additional information regarding copyright ownership.
- * The ASF licenses this file to You under the Apache License, Version 2.0.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
  */
 package org.apache.rocketmq.studio.ops.alert;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
@@ -16,6 +27,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.studio.audit.OperationAuditService;
 import org.apache.rocketmq.studio.cluster.metrics.AlertingProperties;
 import org.apache.rocketmq.studio.common.domain.PageResult;
+import org.apache.rocketmq.studio.common.util.BoundedResponseBodyInterceptor;
 import org.apache.rocketmq.studio.common.util.NoRedirectClientHttpRequestFactory;
 import org.apache.rocketmq.studio.common.util.TextBounds;
 import org.apache.rocketmq.studio.common.util.UrlHostGuard;
@@ -50,6 +62,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -63,6 +76,7 @@ import jakarta.mail.internet.InternetAddress;
 @Service
 public class NotificationOutboxService {
     private static final int MAX_ATTEMPTS = 5;
+    private static final int MAX_WEBHOOK_RESPONSE_BYTES = 5 * 1024 * 1024;
     private static final int BATCH_SIZE = 20;
     private static final Duration DEFAULT_CLAIM_TIMEOUT = Duration.ofMinutes(1);
     private static final Duration DEFAULT_CLAIM_RENEWAL_INTERVAL = Duration.ofSeconds(20);
@@ -137,6 +151,7 @@ public class NotificationOutboxService {
         this.alertRepository = alertRepository;
         this.operationAuditService = operationAuditService;
         this.restTemplate = restTemplate;
+        this.restTemplate.getInterceptors().add(new BoundedResponseBodyInterceptor(MAX_WEBHOOK_RESPONSE_BYTES));
         this.mailSender = mailSender;
         this.alertingProperties = alertingProperties == null ? new AlertingProperties() : alertingProperties;
         this.claimTimeout = positiveDuration(this.alertingProperties.getNotificationClaimTimeout(),
@@ -196,7 +211,12 @@ public class NotificationOutboxService {
             row.setStatus(NotificationOutboxStatus.PENDING.name());
             row.setAttemptCount(0);
             row.setMessageContent(AlertNotificationTemplate.render(rule.getNotificationTemplate(), alert, rule));
-            row.setNextAttemptAt(silenceEndsAt == null ? utcNow() : silenceEndsAt);
+            LocalDateTime now = utcNow();
+            row.setNextAttemptAt(silenceEndsAt == null ? now : silenceEndsAt);
+            // The retention cutoff is computed in UTC; leaving these to the database defaults would
+            // stamp them with the session clock (Asia/Shanghai in the compose deploy) instead.
+            row.setGmtCreate(now);
+            row.setGmtModified(now);
             mapper.insert(row);
         }
     }
@@ -250,7 +270,8 @@ public class NotificationOutboxService {
         int updated = mapper.update(null, new UpdateWrapper<RmqAlertNotificationOutbox>()
                 .set("status", NotificationOutboxStatus.PENDING.name()).set("attempt_count", 0)
                 .set("next_attempt_at", now).set("sending_started_at", null).set("claim_token", null)
-                .set("last_error", null).eq("id", deliveryId).eq("status", NotificationOutboxStatus.FAILED.name()));
+                .set("last_error", null).set("gmt_modified", now)
+                .eq("id", deliveryId).eq("status", NotificationOutboxStatus.FAILED.name()));
         if (updated != 1) {
             throw new org.apache.rocketmq.studio.common.exception.BusinessException(400,
                     "Only failed notification deliveries can be retried");
@@ -275,6 +296,14 @@ public class NotificationOutboxService {
                 succeeded.add(deliveryId);
             } catch (org.apache.rocketmq.studio.common.exception.BusinessException error) {
                 failures.put(deliveryId, error.getMessage());
+            } catch (RuntimeException error) {
+                // Each id was already committed by its own update, so an unexpected failure on one
+                // row must not discard the outcome of the ids before it (the loop's whole purpose):
+                // record it and keep going, the way every other per-item loop in this codebase does.
+                log.warn("Retrying notification delivery {} failed unexpectedly: {}",
+                        deliveryId, error.getMessage());
+                failures.put(deliveryId, error.getMessage() == null
+                        ? error.getClass().getSimpleName() : error.getMessage());
             }
         }
         return new NotificationDeliveryBulkRetryResult(succeeded, failures);
@@ -313,8 +342,9 @@ public class NotificationOutboxService {
             // each claim so a row cannot be born with an already-expired lease.
             LocalDateTime claimStartedAt = utcNow();
             LocalDateTime claimStaleBefore = claimStartedAt.minus(claimTimeout);
+            int attemptCount = row.getAttemptCount() == null ? 0 : row.getAttemptCount();
             if (mapper.claimForDispatch(row.getId(), claimStartedAt, claimStaleBefore, claimStartedAt,
-                    claimToken) != 1) {
+                    claimToken, attemptCount) != 1) {
                 continue;
             }
             send(row, claimToken);
@@ -364,6 +394,17 @@ public class NotificationOutboxService {
             }
             LocalDateTime attemptStartedAt = utcNow();
             SystemAlertVO alert = loadAlert(row.getAlertId());
+            if (alert.isAcknowledged()) {
+                // The alert was acknowledged after this row was enqueued; drop the pending
+                // delivery instead of paging the operator about an alert they already own,
+                // mirroring the deleteForAcknowledgedAlerts semantics of the bulk-clear action.
+                if (heartbeat.isLeaseOwned()) {
+                    mapper.deleteById(row.getId());
+                    recordDeliverySafely(row, "DELIVER_ALERT_NOTIFICATION", "SKIPPED",
+                            "alert acknowledged before delivery");
+                }
+                return;
+            }
             LocalDateTime silenceEndsAt = silenceService.activeUntil(
                     AlertRuleVO.builder().id(alert.getRuleId()).domain(alert.getDomain()).build(),
                     alert.getInstanceId(), alert.getLabels(), attemptStartedAt);
@@ -421,7 +462,9 @@ public class NotificationOutboxService {
             throw new IllegalStateException("No configured " + channel + " webhook");
         }
         UrlHostGuard.check(webhook, false);
-        ResponseEntity<String> response = restTemplate.postForEntity(dingTalkWebhook(webhook, settings, channel),
+        // The URL already contains escaped query values, including the DingTalk signature.
+        // The String overload would treat it as a URI template and encode those escapes again.
+        ResponseEntity<String> response = restTemplate.postForEntity(URI.create(dingTalkWebhook(webhook, settings, channel)),
                 payload(alert, channel, content), String.class);
         if (!response.getStatusCode().is2xxSuccessful()) {
             throw new IllegalStateException("Webhook returned " + response.getStatusCode());
@@ -449,8 +492,10 @@ public class NotificationOutboxService {
 
     private static void validateDingTalkResponse(String response) {
         try {
-            JsonNode body = JSON.readTree(response);
-            if (body != null && body.path("errcode").canConvertToInt() && body.path("errcode").asInt() == 0) {
+            // Keep nonzero fractions intact: integer conversion truncates them, and
+            // double parsing can underflow a small nonzero error code to zero.
+            JsonNode body = JSON.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS).readTree(response);
+            if (body != null && body.path("errcode").isNumber() && body.path("errcode").decimalValue().signum() == 0) {
                 return;
             }
             String error = body == null ? null : body.path("errmsg").asText(null);
@@ -481,25 +526,72 @@ public class NotificationOutboxService {
         }
         SimpleMailMessage message = new SimpleMailMessage();
         message.setTo(parseRecipients(settings.getEmailRecipients()));
-        message.setSubject("[RocketMQ Studio] " + alert.getTitle());
+        message.setSubject("[RocketMQ Studio] " + subjectLine(alert.getTitle()));
         message.setText(content);
         sender.send(message);
     }
 
+    /**
+     * A mail subject is a single header line: the alert title is the rule's name verbatim, and a
+     * name carrying a line break would otherwise fold the rest of the subject into the header on
+     * the wire (its own line becomes a continuation). Collapse the breaks into spaces, the same
+     * way {@code AlertService} keeps an exported rule comment on one line.
+     */
+    private static String subjectLine(String title) {
+        return title == null ? "" : title.replaceAll("[\\r\\n]+", " ");
+    }
+
     private static String[] parseRecipients(String raw) throws AddressException {
         List<String> recipients = new ArrayList<>();
-        for (String value : raw.split("[,;]")) {
-            String recipient = value.trim();
-            if (!recipient.isEmpty()) {
-                InternetAddress address = new InternetAddress(recipient, true);
-                address.validate();
-                recipients.add(address.getAddress());
+        // Commas and legacy semicolons separate recipients only outside quoted
+        // strings and comments. Comments may nest and contain quoted pairs;
+        // keep each address intact for InternetAddress's strict validation.
+        StringBuilder current = new StringBuilder();
+        boolean quoted = false;
+        int commentDepth = 0;
+        boolean escaped = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (escaped) {
+                current.append(c);
+                escaped = false;
+            } else if ((quoted || commentDepth > 0) && c == '\\') {
+                current.append(c);
+                escaped = true;
+            } else if (commentDepth > 0) {
+                current.append(c);
+                if (c == '(') {
+                    commentDepth++;
+                } else if (c == ')') {
+                    commentDepth--;
+                }
+            } else if (!quoted && c == '(') {
+                current.append(c);
+                commentDepth = 1;
+            } else if (c == '"') {
+                current.append(c);
+                quoted = !quoted;
+            } else if (!quoted && (c == ',' || c == ';')) {
+                addRecipient(current, recipients);
+                current.setLength(0);
+            } else {
+                current.append(c);
             }
         }
+        addRecipient(current, recipients);
         if (recipients.isEmpty()) {
             throw new AddressException("No valid email recipients");
         }
         return recipients.toArray(String[]::new);
+    }
+
+    private static void addRecipient(CharSequence token, List<String> recipients) throws AddressException {
+        String recipient = token.toString().trim();
+        if (!recipient.isEmpty()) {
+            InternetAddress address = new InternetAddress(recipient, true);
+            address.validate();
+            recipients.add(address.getAddress());
+        }
     }
 
     private Map<String, Object> payload(SystemAlertVO alert, String channel, String content) {
@@ -534,10 +626,12 @@ public class NotificationOutboxService {
                 .set("last_error", abbreviate(error)).set("claim_token", null))) {
             return;
         }
-        // "FAILURE" is outside the shared audit result vocabulary (SUCCESS/FAILED/PARTIAL), so
-        // exhausted deliveries never landed in the audit summary's failed bucket.
+        // The audit result vocabulary is SUCCESS/FAILED/PARTIAL (docs/api-spec.md), and the summary
+        // buckets only those three: "RETRYING" rows were counted in its total but in no bucket.
+        // Both branches audit a failed attempt, and the operation name already tells a scheduled
+        // retry (RETRY_ALERT_NOTIFICATION) from an exhausted one (FAIL_ALERT_NOTIFICATION).
         recordDeliverySafely(row, exhausted ? "FAIL_ALERT_NOTIFICATION" : "RETRY_ALERT_NOTIFICATION",
-                exhausted ? "FAILED" : "RETRYING", abbreviate(error));
+                "FAILED", abbreviate(error));
         log.warn("Alert notification {} for event {}: {}", exhausted ? "failed" : "will retry", row.getAlertId(), error);
     }
 
@@ -564,6 +658,10 @@ public class NotificationOutboxService {
 
     private boolean updateClaimed(RmqAlertNotificationOutbox row, String claimToken,
             UpdateWrapper<RmqAlertNotificationOutbox> updates) {
+        // Every claimed state change stamps gmt_modified from the same UTC clock as the retention
+        // cutoff. Without this the ON UPDATE CURRENT_TIMESTAMP default rewrites it in the database
+        // session's timezone and the purge compares two clocks.
+        updates.set("gmt_modified", utcNow());
         return mapper.update(null, updates.eq("id", row.getId()).eq("status", NotificationOutboxStatus.SENDING.name())
                 .eq("claim_token", claimToken)) == 1;
     }

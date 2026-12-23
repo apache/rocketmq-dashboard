@@ -41,7 +41,12 @@ docker compose -f deploy/docker-compose.yml up -d --build
 RocketMQ 集群。要管理真实资源，请注册一个指向你自己 RocketMQ 的实例，或启动下方的
 「内置 RocketMQ 集群（可选）」。
 
-**Studio 服务端口：** 前端 6789（Nginx）、后端 8888（Spring Boot）
+默认 schema 只创建 Studio 所需的表，不写入实例、Topic、消费组或 ACL 示例数据。开发用的演示数据需从
+`deploy/mysql/` 显式导入，不属于默认部署的一部分：先导入 `upgrade-demo-instance.sql`，再导入
+`upgrade-demo-acl.sql`。两个脚本都按当前数字主键 schema 编写、可重复执行，只是示例数据装载器而非
+升级迁移脚本，切勿导入生产数据库。
+
+**Studio 服务端口：** 前端 6789（Nginx，同时代理 `/api`）、后端 8888（Spring Boot，仅容器内可达；后端在 compose 之外直接运行时才对外暴露）
 
 共享环境可复制 `deploy/.env.example` 为 `deploy/.env`，设置
 `STUDIO_AUTH_LOGIN_REQUIRED=true`，并配置 `STUDIO_AUTH_ADMIN_USERNAME` /
@@ -61,8 +66,9 @@ RocketMQ 集群。要管理真实资源，请注册一个指向你自己 RocketM
 docker compose -f deploy/rocketmq/docker-compose.yml up -d
 ```
 
-用 `docker compose -f deploy/rocketmq/docker-compose.yml ps` 确认集群就绪。Studio 通过共享网络
-以 `nameserver:9876`（后端默认值）访问它。
+用 `docker compose -f deploy/rocketmq/docker-compose.yml ps` 确认集群就绪。Studio 通过共享网络以
+NameServer 容器的唯一名 `rmq-nameserver:9876` 访问它（由 `deploy/docker-compose.yml` 设置；网络
+共享时服务名 `nameserver` 可能解析到其他 stack 的容器）。
 
 **RocketMQ 服务端端口：** NameServer 9876、Broker 10911、Proxy Remoting 8080、Proxy gRPC 8081
 
@@ -86,7 +92,7 @@ docker compose -f deploy/rocketmq/docker-compose.yml up -d
 |------|------|
 | **监控面板** | 集群/ Broker / Topic / 消费组全局统计，TPS 趋势图 |
 | **实例管理** | 多实例接入（Proxy / Direct 模式），实例 CRUD |
-| **集群管理** | 集群详情、Broker / NameServer / Proxy 节点运维、集群配置热更新 |
+| **集群管理** | 集群详情、Broker / NameServer / Proxy 节点运维、集群配置热更新、NameServer 配置漂移检测 |
 | **K8s 证书** | Studio 本地 TLS / mTLS / ServiceAccount 证书配置 |
 | **Topic 管理** | Topic CRUD、路由查看、消费者列表、多类型支持（Normal / FIFO / Delay / Transaction / Lite） |
 | **消费组管理** | 消费组 CRUD、消费进度、订阅详情、位点重置、配置导入导出 |
@@ -109,6 +115,8 @@ Studio 只负责**托管**一个通用 Agent CLI（Claude Code 或 Qoder，另�
 指向 `rmqctl mcp config` 输出的外部 Agent。设计与取舍见
 [docs/ai-agent-architecture.md](docs/ai-agent-architecture.md)。
 交互式 CLI 使用方式见 [rmqctl shell 补全指南](docs/rmqctl-completion.md)。
+
+源码构建、访问上下文、只读命令及外部 MCP 客户端配置见 [rmqctl 使用指南](rmqctl/README_zh.md)。
 
 - **会话在服务端持久化**，可从历史抽屉回看。刷新或断线重连回放出的时间线与直播时渲染的完全一致，
   因为两条路径归约到同一套 block 模型。
@@ -133,7 +141,7 @@ Studio 只负责**托管**一个通用 Agent CLI（Claude Code 或 Qoder，另�
 
 ## 开发规范
 
-- **分支说明** — `rocketmq-studio` 是开发主干，请基于它切分支、提 PR；`master_archive` 是原 dashboard 的历史归档，不用于开发；完整流程见 [CONTRIBUTING.md](CONTRIBUTING.md)
+- **分支说明** — `master` 是开发主干，请基于它切分支、提 PR；`master_archive` 是原 dashboard 的历史归档，不用于开发；完整流程见 [CONTRIBUTING.md](CONTRIBUTING.md)
 - **代码风格** — 前端通过 ESLint + Prettier 统一格式，Husky pre-commit hook 自动检查
 - **Commit 格式** — 遵循 Conventional Commits（`feat:` / `fix:` / `refactor:` / `chore:` / `docs:` / `perf:`）
 - **架构测试** — 后端 `mvn test` 自动运行 ArchUnit 六边形架构约束检查

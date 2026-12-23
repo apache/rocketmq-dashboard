@@ -15,6 +15,7 @@ rmqctl/bin/
 # Python artifacts
 __pycache__/
 *.pyc
+.pytest_cache/
 
 # Dependencies
 node_modules/
@@ -28,3 +29,6 @@ docs/generated/
 
 # Deploy environment (local only)
 deploy/.env
+
+# E2E target environment (local only)
+e2e-tests/.env

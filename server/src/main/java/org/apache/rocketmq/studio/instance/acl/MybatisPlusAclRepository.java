@@ -247,6 +247,7 @@ public class MybatisPlusAclRepository implements AclRepository {
         if (!secretProvided && existing == null) {
             throw new BusinessException(400, "secretKey is required for a new plain access account");
         }
+        rejectUnrepresentablePlainRules(config.getAccessKey());
         RmqAclUser entity = new RmqAclUser();
         if (existing != null) {
             entity.setId(existing.getId());
@@ -262,12 +263,25 @@ public class MybatisPlusAclRepository implements AclRepository {
             // Blank secret on an existing account keeps the stored secret unchanged.
             entity.setSecretKey(existing.getSecretKey());
         }
-        entity.setAdmin(config.isAdmin());
+        // The flag is optional in the write contract: an omitted flag keeps the stored value for an
+        // existing account (as the sibling user update does), a new account defaults to false, and
+        // an explicit value always wins.
+        boolean admin = config.getAdmin() != null ? config.getAdmin()
+                : existing != null && Boolean.TRUE.equals(existing.getAdmin());
+        entity.setAdmin(admin);
         entity.setClusters(null);
         entity.setWhiteRemoteAddress(normalizeWhiteRemoteAddress(config.getWhiteRemoteAddress()));
         entity.setGmtModified(LocalDateTime.now());
         if (existing != null) {
-            userMapper.updateById(entity);
+            try {
+                userMapper.updateById(entity);
+            } catch (DuplicateKeyException exception) {
+                // The update rewrites username to the accessKey, so a row that was renamed through
+                // the users form (or created with that name concurrently) hits uk_username here -
+                // the same collision the sibling write paths already translate, and without this the
+                // caller saw a generic 500 "Internal Server Error" for a client mistake.
+                throw aclUserConflict(config.getAccessKey());
+            }
             if (entity.getWhiteRemoteAddress() == null) {
                 // Clearing the whitelist must persist as a null column; updateById skips null fields.
                 clearColumn(userMapper, entity.getId(), "white_remote_address");
@@ -292,7 +306,7 @@ public class MybatisPlusAclRepository implements AclRepository {
                 // hidden (read-back views always mask it).
                 .secretKey(secretProvided ? config.getSecretKey() : null)
                 .whiteRemoteAddress(entity.getWhiteRemoteAddress())
-                .admin(config.isAdmin())
+                .admin(admin)
                 .defaultTopicPerm(config.getDefaultTopicPerm())
                 .defaultGroupPerm(config.getDefaultGroupPerm())
                 .topicPerms(config.getTopicPerms() == null ? null : new ArrayList<>(config.getTopicPerms()))
@@ -307,6 +321,31 @@ public class MybatisPlusAclRepository implements AclRepository {
         }
         String trimmed = value.trim();
         return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private void rejectUnrepresentablePlainRules(String principal) {
+        List<RmqAclRule> rules = ruleMapper.selectList(new QueryWrapper<RmqAclRule>()
+                .eq("principal", principal)
+                .last("FOR UPDATE"));
+        Set<String> defaults = new LinkedHashSet<>();
+        for (RmqAclRule rule : rules) {
+            boolean plainResource = ("Topic".equals(rule.getResourceType())
+                    || "Group".equals(rule.getResourceType()))
+                    && "LITERAL".equals(rule.getResourcePattern())
+                    && StringUtils.hasText(rule.getResource())
+                    && !rule.getResource().contains("=");
+            boolean plainDefault = "Cluster".equals(rule.getResourceType())
+                    && "*".equals(rule.getResource())
+                    && ("DEFAULT_TOPIC".equals(rule.getResourcePattern())
+                    || "DEFAULT_GROUP".equals(rule.getResourcePattern()));
+            if (!"2.0".equals(rule.getAclVersion()) || !"ALLOW".equals(rule.getDecision())
+                    || !"*".equals(rule.getScope()) || !StringUtils.hasText(rule.getActions())
+                    || !plainResource && !plainDefault
+                    || plainDefault && !defaults.add(rule.getResourcePattern())) {
+                throw new BusinessException(409,
+                        "Plain access configuration cannot replace existing ACL rules; manage them as ACL rules");
+            }
+        }
     }
 
     /**

@@ -29,7 +29,8 @@
     right toolchain automatically.
 
 .PARAMETER Version
-    Value injected into cmd.CLIVersion (default: 1.0.0).
+    Value injected into cmd.CLIVersion (default: 3.1.0, the version the Makefile and
+    cmd.CLIVersion already declare).
 
 .PARAMETER Output
     Output binary path (default: bin\rmqctl.exe).
@@ -42,7 +43,7 @@
     .\scripts\build-windows.ps1 -Version 1.2.3 -RunTests
 #>
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "3.1.0",
     [string]$Output = "bin\rmqctl.exe",
     [switch]$RunTests
 )
@@ -52,7 +53,12 @@ $ErrorActionPreference = "Stop"
 # Resolve module root: this script lives in scripts/, module root is one level up.
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $moduleRoot = Split-Path -Parent $scriptDir
-Set-Location $moduleRoot
+$previousGoos = [Environment]::GetEnvironmentVariable("GOOS", "Process")
+$previousGoarch = [Environment]::GetEnvironmentVariable("GOARCH", "Process")
+$previousCgoEnabled = [Environment]::GetEnvironmentVariable("CGO_ENABLED", "Process")
+$previousPath = [Environment]::GetEnvironmentVariable("Path", "Process")
+Push-Location -LiteralPath $moduleRoot
+try {
 
 # Locate the Go toolchain.
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
@@ -65,6 +71,15 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
 
 Write-Host ">> $(go version)"
 Write-Host ">> module root: $moduleRoot"
+
+# This entry point builds and optionally tests a native executable. Do not
+# inherit GOOS/GOARCH left over from a previous cross-compilation command.
+$nativeTarget = go env -json GOHOSTOS GOHOSTARCH | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or -not $nativeTarget.GOHOSTOS -or -not $nativeTarget.GOHOSTARCH) {
+    throw "Could not determine the native Go build target"
+}
+$env:GOOS = $nativeTarget.GOHOSTOS
+$env:GOARCH = $nativeTarget.GOHOSTARCH
 
 # Version metadata, mirroring the Makefile LDFLAGS.
 $gitCommit = "unknown"
@@ -79,6 +94,10 @@ $ldflags = "-s -w -X $pkg.CLIVersion=$Version -X $pkg.GitCommit=$gitCommit -X $p
 $env:CGO_ENABLED = "0"
 
 Write-Host ">> building $Output (VERSION=$Version COMMIT=$gitCommit DATE=$buildDate)"
+$outputDirectory = Split-Path -Parent $Output
+if ($outputDirectory) {
+    New-Item -ItemType Directory -Force -Path $outputDirectory | Out-Null
+}
 go build -ldflags "$ldflags" -o "$Output" main.go
 if ($LASTEXITCODE -ne 0) { throw "go build failed (exit $LASTEXITCODE)" }
 
@@ -92,3 +111,10 @@ if ($RunTests) {
 }
 
 Write-Host ">> done. verify with: .\$Output version"
+} finally {
+    [Environment]::SetEnvironmentVariable("GOOS", $previousGoos, "Process")
+    [Environment]::SetEnvironmentVariable("GOARCH", $previousGoarch, "Process")
+    [Environment]::SetEnvironmentVariable("CGO_ENABLED", $previousCgoEnabled, "Process")
+    [Environment]::SetEnvironmentVariable("Path", $previousPath, "Process")
+    Pop-Location
+}

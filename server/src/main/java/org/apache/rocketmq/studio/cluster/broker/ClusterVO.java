@@ -16,6 +16,7 @@
  */
 package org.apache.rocketmq.studio.cluster.broker;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import org.apache.rocketmq.studio.cluster.config.ClusterConfigVO;
 import org.apache.rocketmq.studio.cluster.nameserver.NameServerVO;
 import org.apache.rocketmq.studio.cluster.proxy.ProxyVO;
@@ -34,6 +35,10 @@ import java.util.List;
  * Clusters are discovered from live broker state and cached by cluster name; they are not
  * backed by a database table, so the identifier stays a String instead of the numeric
  * auto-increment primary key used by persisted entities.
+ *
+ * <p>Carries no topic or consumer-group count: no cluster path measures them, so a number here
+ * would be read as measured. The measured per-cluster counts are served by GET /api/dashboard,
+ * which walks each master broker for them.
  */
 @Data
 @Builder
@@ -41,7 +46,11 @@ import java.util.List;
 @AllArgsConstructor
 public class ClusterVO {
     private String id;
+    // Bookkeeping columns left over from the persisted-entity shape. Clusters are discovered
+    // from the NameServer, so nothing fills them and ClusterInfo does not declare them.
+    @JsonIgnore
     private LocalDateTime gmtCreate;
+    @JsonIgnore
     private LocalDateTime gmtModified;
     private String name;
     private String nsClusterName;
@@ -53,7 +62,5 @@ public class ClusterVO {
     private List<ProxyVO> proxies;
     private List<NameServerVO> nameServers;
     private ClusterConfigVO config;
-    private int topicCount;
-    private int groupCount;
     private List<Integer> tpsHistory;
 }

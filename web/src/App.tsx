@@ -22,6 +22,11 @@ import { getAuthStatus } from './api/auth';
 import { isMockMode } from './services/dataMode';
 import { useLang } from './i18n/LangContext';
 import useAuthStore from './stores/authStore';
+import {
+  USER_ADMIN_STORAGE_KEY,
+  USER_ID_STORAGE_KEY,
+  USER_STORAGE_KEY,
+} from './stores/authStorage';
 import MainLayout from './layouts/MainLayout';
 
 const LoginPage = lazy(() => import('./pages/login'));
@@ -37,8 +42,7 @@ const K8sCertsPage = lazy(() => import('./pages/cluster/certs'));
 const ClientsPage = lazy(() => import('./pages/cluster/clients'));
 const DashboardOpsPage = lazy(() => import('./pages/home/dashboard'));
 const AlertsPage = lazy(() => import('./pages/ops/alerts'));
-const SystemAlertsPage = lazy(() => import('./pages/ops/systemAlerts'));
-const NotificationDeliveriesPage = lazy(() => import('./pages/ops/notificationDeliveries'));
+const ClusterAlertsHub = lazy(() => import('./pages/ops/clusterAlertsHub'));
 const AuditPage = lazy(() => import('./pages/ops/audit'));
 const AiPage = lazy(() => import('./pages/ai'));
 const SettingsPage = lazy(() => import('./pages/settings'));
@@ -59,6 +63,27 @@ export function AuthGate() {
   const syncAuth = useAuthStore((state) => state.login);
   const [gateState, setGateState] = useState<AuthGateState>(isMockMode() ? 'allowed' : 'checking');
   const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    if (isMockMode()) return;
+
+    const onStorage = (event: StorageEvent) => {
+      if (
+        event.key !== null &&
+        event.key !== USER_STORAGE_KEY &&
+        event.key !== USER_ID_STORAGE_KEY &&
+        event.key !== USER_ADMIN_STORAGE_KEY
+      ) {
+        return;
+      }
+      // Another tab may have changed the shared cookie too. Hide the old account's
+      // page while the server confirms which session is now active.
+      setGateState('checking');
+      setAttempt((current) => current + 1);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   useEffect(() => {
     if (isMockMode()) return;
@@ -184,10 +209,13 @@ function App() {
             <Route path="cluster/clients" element={<ClientsPage />} />
             <Route path="ops/dashboard" element={<DashboardOpsPage />} />
             <Route path="ops/grafana" element={<GrafanaDashboardsPage />} />
-            <Route path="ops/alerts" element={<AlertsPage />} />
+            <Route path="ops/alerts" element={<ClusterAlertsHub initialTab="rules" />} />
             <Route path="ops/business-alerts" element={<AlertsPage domain="BUSINESS" />} />
-            <Route path="ops/system-alerts" element={<SystemAlertsPage />} />
-            <Route path="ops/alert-deliveries" element={<NotificationDeliveriesPage />} />
+            <Route path="ops/system-alerts" element={<ClusterAlertsHub initialTab="events" />} />
+            <Route
+              path="ops/alert-deliveries"
+              element={<ClusterAlertsHub initialTab="deliveries" />}
+            />
             <Route path="ops/audit" element={<AuditPage />} />
             <Route path="ai" element={<AiPage />} />
             <Route path="ai/c/:conversationId" element={<AiPage />} />
