@@ -21,7 +21,7 @@ package catalog
 var defaultDocument = Document{
 	Version:              "2.0.0",
 	MinimumClientVersion: "2.0.0",
-	Digest:               "a271358fe9ec12811181573e005a7bcdc72961ce95b581a7674e0d1046ed272f",
+	Digest:               "c172ccd9207b2724145bb50616b6f589a2221b7bd7a4e55da05b8fbdd7c62dad",
 	Tools: []Tool{
 		{
 			Name:                 "rmq.acl.list",
