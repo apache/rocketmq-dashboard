@@ -1441,6 +1441,8 @@ POST /api/topics/send
 
 ### 5.9 获取 LiteTopic 会话列表
 
+调用前可用 5.13 的 `capability` 检查集群是否支持 LiteTopic。列表、会话详情、配额和能力探测这四个 GET 接口均不接收 `instanceId`。列表的 `pattern` 用于筛选，不能直接作为 5.11 写操作的目标。
+
 ```
 GET /api/liteTopic/list?pattern={pattern}&namespace={namespace}
 ```
@@ -1504,12 +1506,33 @@ POST /api/liteTopic/extendTTL
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `instanceId` | `string` | 是 | 所属实例 ID |
-| `topicPattern` | `string` | 是 | LiteTopic 模式 |
+| `topicPattern` | `string` | 是 | 要修改的 Lite 父主题名称，使用具体名称 |
 | `newTTL` | `number` | 是 | 新的 TTL（毫秒），必须为正数 |
+
+例如，将实例 `rmq-prod` 中已登记的父主题 `orders` 的 TTL 调整为 30 分钟，请求体为
+
+```json
+{
+  "instanceId": "rmq-prod",
+  "topicPattern": "orders",
+  "newTTL": 1800000
+}
+```
+
+`instanceId` 和 `topicPattern` 均不能为空或仅含空白。`newTTL` 必须是正整数毫秒数，缺失、为零或为负数时请求会被拒绝（`400`）。
 
 **单位口径**：`newTTL` 用**毫秒**，与 5.3 创建 Lite 父主题时的 `liteTtlMinutes`（**分钟**）不同——两者操作的是同一个 broker 属性 `lite.topic.expiration`。换算边界为 `分钟 = clamp(round(毫秒 / 60000), 1, 43200)`：亚分钟精度四舍五入到分钟，结果夹在 1 分钟与 30 天之间，因此 `newTTL` 小于 30000 毫秒一律落成 1 分钟、大于 2592000000 毫秒一律落成 43200 分钟。
 
-**实例门禁**：父主题只能属于 Apache 厂商实例（与 5.3 的 `type=LITE` 创建一致）；非 Apache 厂商返回 `501`，父主题未在 Studio 注册返回 `409`，父主题在目标集群上不存在返回 `404`。多 master 部分写入失败返回 `502`，`message` 中列出已改写的 master、失败的 master 与未尝试的 master；延长操作幂等，重跑即可收敛。
+**实例和资源归属**
+
+只支持 Apache 实例的 Lite 父主题。Studio 会先按实例和主题查找注册记录，再向目标集群的各个 master 写入 TTL。
+
+| HTTP 状态码 | 原因及处理建议 |
+|------|------|
+| `404` | 找不到实例、没有对应的资源注册记录，或目标集群中找不到父主题。请先核对实例、注册信息和实际主题。 |
+| `409` | 资源属于其他实例、同名记录匹配多个 Broker 集群，或目标是 `%RETRY%`、`%DLQ%` 等派生主题。请核对归属并使用唯一的 Lite 父主题名称。 |
+| `501` | 当前厂商不支持此写操作。请使用 Apache 实例。 |
+| `502` | 写入部分 master 失败。`message` 会列出已写入、失败和未尝试的 master。处理故障后可用相同的 TTL 重试。 |
 
 **Response `data`:** `null`
 
