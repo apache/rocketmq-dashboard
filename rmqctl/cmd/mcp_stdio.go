@@ -148,7 +148,9 @@ func (p *stdioProxy) run(ctx context.Context) error {
 		// Keep handling responses, server notifications and cancellation while a
 		// handshake message is in flight; ordinary calls may run concurrently once
 		// the initialized notification has been sent successfully.
-		if !p.ready && p.activeCalls > 0 {
+		// At capacity, defer stdin instead of blocking the loop on a call slot;
+		// notifications, results and cancellation must still be serviced.
+		if p.activeCalls >= maxConcurrentCalls || (!p.ready && p.activeCalls > 0) {
 			events = nil
 		}
 		select {
@@ -276,7 +278,7 @@ func sendMessage(
 
 func writeStdioError(out io.Writer, errOut io.Writer, requestLine string, callErr error) {
 	requestID := extractRequestID([]byte(requestLine))
-	fmt.Fprintln(errOut, "mcp stdio proxy call failed:", safeStdioDiagnostic(callErr.Error()))
+	fmt.Fprintln(errOut, "mcp stdio proxy call failed:", safeStdioDiagnostic(safeTerminalDiagnostic(callErr.Error())))
 	if requestID == nil {
 		return
 	}
@@ -296,6 +298,29 @@ func writeStdioError(out io.Writer, errOut io.Writer, requestLine string, callEr
 		}
 		if hint == "" {
 			hint = "Check the MCP configuration and retry the request."
+		}
+		rpcError = jsonRPCError{
+			Code:    jsonrpcServerErrorCode,
+			Message: message,
+			Data: &jsonRPCErrorData{
+				Code:    code,
+				Message: message,
+				Hint:    hint,
+			},
+		}
+	} else {
+		// Connection refusals, TLS failures, timeouts and protocol-decode errors carry no HTTP
+		// status, but the caller still needs the cause: an MCP client that only receives
+		// "stdio proxy call failed" cannot tell the user (or the model) anything but "go look at
+		// the logs". normalizeCLIError classifies them the same way the CLI's own error path
+		// does, and the sanitized text travels in both message and data so the frame is
+		// actionable on its own.
+		cliError := normalizeCLIError(callErr)
+		code := safeStdioDiagnostic(cliError.Code)
+		message := safeStdioDiagnostic(cliError.Message)
+		hint := safeStdioDiagnostic(cliError.Hint)
+		if message == "" {
+			message = "stdio proxy call failed"
 		}
 		rpcError = jsonRPCError{
 			Code:    jsonrpcServerErrorCode,
@@ -342,6 +367,20 @@ func safeDiagnosticText(text string) string {
 			return character
 		}
 	}, text)
+}
+
+// safeTerminalDiagnostic keeps the existing whitespace normalization and makes
+// other ASCII controls visible at terminal boundaries, leaving structured values alone.
+func safeTerminalDiagnostic(text string) string {
+	var diagnostic strings.Builder
+	for _, character := range safeDiagnosticText(text) {
+		if character < 0x20 || character == 0x7f {
+			fmt.Fprintf(&diagnostic, "\\x%02x", character)
+		} else {
+			diagnostic.WriteRune(character)
+		}
+	}
+	return diagnostic.String()
 }
 
 func extractRequestID(payload []byte) any {

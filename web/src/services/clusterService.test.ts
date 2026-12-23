@@ -22,20 +22,62 @@ vi.mock('../config', () => ({
   API_BASE_URL: '/api',
 }));
 
+// @types/node is deliberately not a dependency of the web package, so node:fs is reached through a
+// dynamic import with an opaque specifier and `declare const` types the __dirname vitest injects.
+declare const __dirname: string;
+
+interface NodeFs {
+  readFileSync(path: string, encoding: string): string;
+}
+
+/**
+ * The comparison scope of NameServerConfigDiffService lives in this server resource and nowhere
+ * else: the service loads SAFE_CONFIG_KEYS from it and returns those names as comparedKeys, and the
+ * resource itself documents that adding or removing a key there is the only change needed.
+ * web/src/services -> repo root is three levels up.
+ */
+const NAMESERVER_SAFE_CONFIG_KEYS_PATH = `${__dirname}/../../../server/src/main/resources/cluster/nameserver-safe-config-keys.yml`;
+
+async function readNameserverSafeConfigKeys(): Promise<string[]> {
+  const fs = (await import('node:fs' as string)) as unknown as NodeFs;
+  return fs
+    .readFileSync(NAMESERVER_SAFE_CONFIG_KEYS_PATH, 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('- '))
+    .map((line) => line.slice(2).trim());
+}
+
 import {
+  createNameServer,
   createK8sCert,
+  deleteNameServer,
   deleteK8sCert,
   getCluster,
   getNameServerConfigDiff,
   listClusters,
   listK8sCerts,
   previewClusterConfig,
+  testClusterConnection,
   updateClusterConfig,
   updateK8sCert,
   updateNameServer,
 } from './clusterService';
 
 describe('clusterService mock clusters', () => {
+  it('requires the NameServer address the endpoint requires', async () => {
+    // TestConnectionDTO declares @NotBlank namesrvAddr, so the endpoint answers 400
+    // "namesrvAddr is required" for a blank address. The connect form's required rule accepts a
+    // whitespace-only value (async-validator's required rule rejects only the empty string), so
+    // the service sees blank input and the mock must reject it like connectionsService does.
+    await expect(testClusterConnection('   ')).rejects.toThrow('namesrvAddr is required');
+    await expect(testClusterConnection('')).rejects.toThrow('namesrvAddr is required');
+
+    await expect(testClusterConnection(' 10.101.2.1:9876 ')).resolves.toMatchObject({
+      connected: true,
+      namesrvAddr: '10.101.2.1:9876',
+    });
+  });
   it('returns defensive copies from cluster detail reads', async () => {
     const cluster = await getCluster('cluster-prod');
     const originalBrokerStatus = cluster.brokers[0].status;
@@ -90,6 +132,17 @@ describe('clusterService mock clusters', () => {
     ]);
   });
 
+  it('advertises the NameServer comparison scope the endpoint reports', async () => {
+    const safeConfigKeys = await readNameserverSafeConfigKeys();
+
+    // A short list here is not harmless: the drift panel renders comparedKeys as chips next to the
+    // differences, so a mock list the service never compares claims a comparison the product does
+    // not perform. This pins the mock to the server resource instead of a hand-copied subset.
+    expect(safeConfigKeys.length).toBeGreaterThan(2);
+    const result = await getNameServerConfigDiff('cluster-prod');
+    expect(result.comparedKeys).toEqual(safeConfigKeys);
+  });
+
   it('previews mock config updates without mutating the cluster', async () => {
     const before = await getCluster('cluster-prod');
 
@@ -138,34 +191,37 @@ describe('clusterService mock clusters', () => {
     }
   });
 
-  it('rejects NameServer edits that would duplicate an address in the same cluster', async () => {
+  it('accepts the update DTO without renaming a mock NameServer', async () => {
     const clusterId = 'cluster-prod';
+    const addr = 'nameserver-update.example:9876';
+    const newAddr = 'nameserver-renamed.example:9876';
+    await createNameServer({ clusterId, addr });
     const original = await getCluster(clusterId);
-    const [first, second] = original.nameServers;
 
     try {
-      await expect(
-        updateNameServer({
-          clusterId,
-          addr: first.addr,
-          newAddr: second.addr,
-        }),
-      ).rejects.toThrow(`NameServer already exists: ${second.addr}`);
-
-      const fresh = await getCluster(clusterId);
-      expect(fresh.nameServers.map((item) => item.addr)).toEqual(
-        original.nameServers.map((item) => item.addr),
-      );
+      for (const version of [undefined, '5.4.0']) {
+        const request = { clusterId, addr, version, newAddr };
+        await expect(updateNameServer(request)).resolves.toBeUndefined();
+        expect((await getCluster(clusterId)).nameServers).toEqual(original.nameServers);
+      }
     } finally {
       const current = await getCluster(clusterId);
-      for (let index = 0; index < original.nameServers.length; index += 1) {
-        const currentAddr = current.nameServers[index]?.addr;
-        const originalAddr = original.nameServers[index].addr;
-        if (currentAddr && currentAddr !== originalAddr) {
-          await updateNameServer({ clusterId, addr: currentAddr, newAddr: originalAddr });
+      for (const candidate of [addr, newAddr]) {
+        if (current.nameServers.some((item) => item.addr === candidate)) {
+          await deleteNameServer({ clusterId, addr: candidate });
         }
       }
     }
+  });
+
+  it('rejects a NameServer update when its target is absent from the selected cluster', async () => {
+    const clusterId = 'cluster-prod';
+    const before = await getCluster(clusterId);
+
+    await expect(
+      updateNameServer({ clusterId, addr: 'missing.example:9876', version: '5.4.0' }),
+    ).rejects.toThrow('NameServer not found: missing.example:9876');
+    expect((await getCluster(clusterId)).nameServers).toEqual(before.nameServers);
   });
 
   it('copies certificate SAN arrays before writing them into the mock store', async () => {

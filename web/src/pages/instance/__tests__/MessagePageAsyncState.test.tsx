@@ -22,6 +22,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MessageRecord, TraceRecord } from '../../../api/message';
 import { LangProvider } from '../../../i18n/LangContext';
+import useAuthStore from '../../../stores/authStore';
 import MessagePage from '../message';
 
 const serviceMocks = vi.hoisted(() => ({
@@ -40,6 +41,10 @@ const historyMocks = vi.hoisted(() => ({
   getQueryHistorySummary: vi.fn(),
   listMessageQueryHistory: vi.fn(),
   listTraceQueryHistory: vi.fn(),
+}));
+const consumerServiceMocks = vi.hoisted(() => ({
+  listAllConsumerGroups: vi.fn(),
+  getConsumerGroup: vi.fn(),
 }));
 
 vi.mock('../../../services/messageService', () => ({
@@ -67,6 +72,10 @@ vi.mock('../../../services/instanceService', () => ({
 }));
 vi.mock('../../../services/topicService', () => ({
   listTopics: vi.fn().mockResolvedValue([{ name: 'topic-a' }]),
+}));
+vi.mock('../../../services/consumerService', () => ({
+  listAllConsumerGroups: consumerServiceMocks.listAllConsumerGroups,
+  getConsumerGroup: consumerServiceMocks.getConsumerGroup,
 }));
 
 beforeAll(() => {
@@ -145,10 +154,22 @@ const selectTopic = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(topicOptions[topicOptions.length - 1]!);
 };
 
+const openDirectConsumeTarget = async (user: ReturnType<typeof userEvent.setup>, msgId: string) => {
+  const row = await screen.findByRole('row', { name: new RegExp(msgId) });
+  await user.click(within(row).getByRole('button', { name: /详情/ }));
+  const dialog = await screen.findByRole('dialog', { name: '消息详情' });
+  await user.click(within(dialog).getByRole('combobox', { name: '选择在线消费组' }));
+  await user.click(await screen.findByText('group-online（1）'));
+  await user.click(within(dialog).getByRole('combobox', { name: '选择在线客户端' }));
+  await user.click(await screen.findByText('client-1 · 10.0.0.9:40001'));
+  return within(dialog).getByRole('button', { name: /直接消费/ });
+};
+
 describe('MessagePage async request ownership', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    useAuthStore.setState({ user: null, userId: null, admin: null });
     serviceMocks.getMessageTrace.mockResolvedValue(null);
     serviceMocks.getMessageTraceByKey.mockResolvedValue(null);
     historyMocks.getQueryHistorySummary.mockResolvedValue({ messageQueries: 0, traceQueries: 0 });
@@ -164,6 +185,8 @@ describe('MessagePage async request ownership', () => {
       page: 1,
       size: 20,
     });
+    consumerServiceMocks.listAllConsumerGroups.mockResolvedValue([]);
+    consumerServiceMocks.getConsumerGroup.mockResolvedValue({ instances: [] });
     instanceFilterMocks.useInstanceFilter.mockReturnValue({
       selectedInstanceId: 1,
       selectInstance: vi.fn(),
@@ -327,6 +350,28 @@ describe('MessagePage async request ownership', () => {
     ).toBeInTheDocument();
   });
 
+  it('reports a failed trace request on the verify tab instead of an empty consumer table', async () => {
+    serviceMocks.queryMessages.mockResolvedValue([createMessage('message-a')]);
+    serviceMocks.getMessageTrace.mockRejectedValue(
+      new Error('Message query provider is not configured'),
+    );
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderPage();
+    await selectTopic(user);
+
+    await user.click(screen.getByRole('button', { name: /^search查询$/ }));
+    const row = await screen.findByRole('row', { name: /message-a/ });
+    await user.click(within(row).getByRole('button', { name: /详情/ }));
+    const dialog = await screen.findByRole('dialog', { name: '消息详情' });
+
+    // Both tabs read the same payload, so the verify tab must not present the failure as
+    // "no consumer groups consumed this message".
+    await user.click(within(dialog).getByText('验证'));
+    expect(
+      await within(dialog).findByText('Message query provider is not configured'),
+    ).toBeInTheDocument();
+  });
+
   it('loads a message trace lazily and reuses it for the same message', async () => {
     serviceMocks.queryMessages.mockResolvedValue([createMessage('message-a')]);
     serviceMocks.getMessageTrace.mockResolvedValue(createTrace('cached-trace'));
@@ -355,8 +400,49 @@ describe('MessagePage async request ownership', () => {
     expect(serviceMocks.getMessageTrace).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps a manually refreshed trace when the tab is re-entered', async () => {
+    serviceMocks.queryMessages.mockResolvedValue([createMessage('message-a')]);
+    serviceMocks.getMessageTrace
+      .mockResolvedValueOnce(createTrace('first-trace'))
+      .mockResolvedValueOnce(createTrace('refreshed-trace'));
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderPage();
+    await selectTopic(user);
+
+    await user.click(screen.getByRole('button', { name: /^search查询$/ }));
+    const row = await screen.findByRole('row', { name: /message-a/ });
+    await user.click(within(row).getByRole('button', { name: /详情/ }));
+    const dialog = await screen.findByRole('dialog', { name: '消息详情' });
+
+    await user.click(within(dialog).getByText('消息轨迹'));
+    expect(await within(dialog).findByText('first-trace description')).toBeInTheDocument();
+
+    // An explicit lookup of the same msgId supersedes the cached snapshot ...
+    await user.click(within(dialog).getByRole('button', { name: /查询轨迹/ }));
+    expect(await within(dialog).findByText('refreshed-trace description')).toBeInTheDocument();
+
+    // ... and a tab round-trip must not bring the superseded one back.
+    await user.click(within(dialog).getByText('消息内容'));
+    await user.click(within(dialog).getByText('消息轨迹'));
+    expect(await within(dialog).findByText('refreshed-trace description')).toBeInTheDocument();
+    expect(within(dialog).queryByText('first-trace description')).not.toBeInTheDocument();
+  });
+
   it('requiresGroupAndClientBeforeDirectConsumeTest', async () => {
     serviceMocks.queryMessages.mockResolvedValue([createMessage('message-a')]);
+    serviceMocks.consumeMessageDirectly.mockResolvedValue({
+      consumeResult: 'CONSUMED',
+      remark: '',
+      spentTimeMillis: 12,
+    });
+    consumerServiceMocks.listAllConsumerGroups.mockResolvedValue([
+      { name: 'group-online', onlineInstances: 1, instances: [{ clientId: 'client-1' }] },
+      { name: 'group-offline', onlineInstances: 0, instances: [] },
+    ]);
+    consumerServiceMocks.getConsumerGroup.mockResolvedValue({
+      name: 'group-online',
+      instances: [{ clientId: 'client-1', address: '10.0.0.9:40001' }],
+    });
     const user = userEvent.setup({ pointerEventsCheck: 0 });
     renderPage();
     await selectTopic(user);
@@ -366,19 +452,142 @@ describe('MessagePage async request ownership', () => {
     await user.click(within(row).getByRole('button', { name: /详情/ }));
 
     const dialog = await screen.findByRole('dialog', { name: '消息详情' });
-    await user.click(within(dialog).getByRole('button', { name: /直接消费/ }));
-    const consumeDialogTitle = await screen.findByText('直接消费消息');
-    const consumeDialog = consumeDialogTitle.closest('[role="dialog"]');
-    expect(consumeDialog).not.toBeNull();
-    expect(
-      within(consumeDialog as HTMLElement).getByPlaceholderText('目标消费者组'),
-    ).toBeInTheDocument();
-    expect(
-      within(consumeDialog as HTMLElement).getByPlaceholderText('在线客户端 ID'),
-    ).toBeInTheDocument();
+    const consumeButton = within(dialog).getByRole('button', { name: /直接消费/ });
+    // 目标改选在 footer 上，二级弹窗不再存在；没选全时按钮直接禁用而不是弹提示。
+    expect(screen.queryByText('直接消费消息')).not.toBeInTheDocument();
+    expect(consumeButton).toBeDisabled();
 
-    await user.click(within(consumeDialog as HTMLElement).getByRole('button', { name: /执\s*行/ }));
-    expect(serviceMocks.consumeMessageDirectly).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole('combobox', { name: '选择在线消费组' }));
+    const groupOption = await screen.findByText('group-online（1）');
+    expect(screen.queryByText(/group-offline/)).not.toBeInTheDocument();
+    await user.click(groupOption);
+    expect(consumeButton).toBeDisabled();
+
+    await user.click(within(dialog).getByRole('combobox', { name: '选择在线客户端' }));
+    await user.click(await screen.findByText('client-1 · 10.0.0.9:40001'));
+    expect(consumeButton).toBeEnabled();
+
+    await user.click(consumeButton);
+    await waitFor(() =>
+      expect(serviceMocks.consumeMessageDirectly).toHaveBeenCalledWith({
+        instanceId: 1,
+        topic: 'topic-message-a',
+        msgId: 'message-a',
+        consumerGroup: 'group-online',
+        clientId: 'client-1',
+      }),
+    );
+  });
+
+  describe('direct-consume request ownership', () => {
+    beforeEach(() => {
+      serviceMocks.consumeMessageDirectly.mockReset();
+      serviceMocks.queryMessages.mockResolvedValue([
+        createMessage('message-a'),
+        createMessage('message-b'),
+      ]);
+      consumerServiceMocks.listAllConsumerGroups.mockResolvedValue([
+        { name: 'group-online', onlineInstances: 1, instances: [{ clientId: 'client-1' }] },
+      ]);
+      consumerServiceMocks.getConsumerGroup.mockResolvedValue({
+        name: 'group-online',
+        instances: [{ clientId: 'client-1', address: '10.0.0.9:40001' }],
+      });
+      vi.spyOn(message, 'info').mockImplementation(vi.fn());
+      vi.spyOn(message, 'error').mockImplementation(vi.fn());
+    });
+
+    it('submitsOnceBeforeRenderingAndAllowsRetryAfterFailureTest', async () => {
+      const pending = createDeferred<never>();
+      serviceMocks.consumeMessageDirectly.mockReturnValueOnce(pending.promise).mockResolvedValue({
+        consumeResult: 'CR_SUCCESS',
+        remark: '',
+        spentTimeMillis: 12,
+      });
+      const user = userEvent.setup({ pointerEventsCheck: 0 });
+      renderPage();
+      await selectTopic(user);
+      await user.click(screen.getByRole('button', { name: /^search查询$/ }));
+      const consumeButton = await openDirectConsumeTarget(user, 'message-a');
+
+      act(() => {
+        consumeButton.click();
+        consumeButton.click();
+      });
+
+      expect(serviceMocks.consumeMessageDirectly).toHaveBeenCalledTimes(1);
+      expect(consumeButton).toHaveClass('ant-btn-loading');
+      await act(async () => pending.reject(new Error('consume failed')));
+      expect(message.error).toHaveBeenCalledWith('consume failed');
+      expect(consumeButton).not.toHaveClass('ant-btn-loading');
+      await user.click(consumeButton);
+      expect(serviceMocks.consumeMessageDirectly).toHaveBeenCalledTimes(2);
+      expect(message.info).toHaveBeenCalledWith(expect.stringContaining('CR_SUCCESS'));
+    });
+
+    it.each(['success', 'failure'])(
+      'ignoresClosedDialogCompletionWhileAnotherConsumeIsPending_%s_Test',
+      async (outcome) => {
+        const first = createDeferred<{ consumeResult: string; spentTimeMillis: number }>();
+        const second = createDeferred<{ consumeResult: string; spentTimeMillis: number }>();
+        serviceMocks.consumeMessageDirectly
+          .mockReturnValueOnce(first.promise)
+          .mockReturnValueOnce(second.promise);
+        const user = userEvent.setup({ pointerEventsCheck: 0 });
+        renderPage();
+        await selectTopic(user);
+        await user.click(screen.getByRole('button', { name: /^search查询$/ }));
+        await user.click(await openDirectConsumeTarget(user, 'message-a'));
+        const dialog = screen.getByRole('dialog', { name: '消息详情' });
+        await user.click(within(dialog).getByRole('button', { name: /关\s*闭/ }));
+
+        const consumeButton = await openDirectConsumeTarget(user, 'message-b');
+        expect(consumeButton).not.toHaveClass('ant-btn-loading');
+        await user.click(consumeButton);
+        expect(serviceMocks.consumeMessageDirectly).toHaveBeenCalledTimes(2);
+        expect(serviceMocks.consumeMessageDirectly).toHaveBeenLastCalledWith(
+          expect.objectContaining({ msgId: 'message-b', topic: 'topic-message-b' }),
+        );
+        await act(async () => {
+          if (outcome === 'success')
+            first.resolve({ consumeResult: 'OLD_RESULT', spentTimeMillis: 1 });
+          else first.reject(new Error('old failure'));
+        });
+
+        expect(message.info).not.toHaveBeenCalled();
+        expect(message.error).not.toHaveBeenCalled();
+        expect(consumeButton).toHaveClass('ant-btn-loading');
+        await user.click(consumeButton);
+        expect(serviceMocks.consumeMessageDirectly).toHaveBeenCalledTimes(2);
+        await act(async () => second.resolve({ consumeResult: 'CR_SUCCESS', spentTimeMillis: 12 }));
+        expect(message.info).toHaveBeenCalledWith(expect.stringContaining('CR_SUCCESS'));
+        expect(consumeButton).not.toHaveClass('ant-btn-loading');
+      },
+    );
+
+    it.each(['success', 'failure'])(
+      'ignoresDirectConsumeCompletionAfterUnmount_%s_Test',
+      async (outcome) => {
+        const pending = createDeferred<{ consumeResult: string; spentTimeMillis: number }>();
+        serviceMocks.consumeMessageDirectly.mockReturnValueOnce(pending.promise);
+        const user = userEvent.setup({ pointerEventsCheck: 0 });
+        const view = renderPage();
+        await selectTopic(user);
+        await user.click(screen.getByRole('button', { name: /^search查询$/ }));
+        await user.click(await openDirectConsumeTarget(user, 'message-a'));
+
+        expect(serviceMocks.consumeMessageDirectly).toHaveBeenCalledTimes(1);
+        view.unmount();
+        await act(async () => {
+          if (outcome === 'success')
+            pending.resolve({ consumeResult: 'OLD_RESULT', spentTimeMillis: 1 });
+          else pending.reject(new Error('old failure'));
+        });
+
+        expect(message.info).not.toHaveBeenCalled();
+        expect(message.error).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it('disablesDirectConsumeWithReasonWhenTheSelectedInstanceDoesNotAdvertiseItTest', async () => {
@@ -627,7 +836,9 @@ describe('MessagePage async request ownership', () => {
     await user.type(firstTraceTopicInput, '  CUSTOM_TRACE  ');
 
     await waitFor(() => {
-      expect(localStorage.getItem('rocketmq-studio-message-trace-topic:1')).toBe('CUSTOM_TRACE');
+      expect(localStorage.getItem('rocketmq-studio-message-trace-topic:anonymous:1')).toBe(
+        'CUSTOM_TRACE',
+      );
     });
 
     firstRender.unmount();
@@ -644,8 +855,8 @@ describe('MessagePage async request ownership', () => {
   });
 
   it('does not leak a stored custom trace topic between instances', async () => {
-    localStorage.setItem('rocketmq-studio-message-trace-topic:1', 'TRACE_A');
-    localStorage.setItem('rocketmq-studio-message-trace-topic:2', 'TRACE_B');
+    localStorage.setItem('rocketmq-studio-message-trace-topic:anonymous:1', 'TRACE_A');
+    localStorage.setItem('rocketmq-studio-message-trace-topic:anonymous:2', 'TRACE_B');
     serviceMocks.queryMessages.mockResolvedValue([createMessage('instance-message')]);
     let currentInstanceId = 1;
     instanceFilterMocks.useInstanceFilter.mockImplementation(() => ({
@@ -674,6 +885,34 @@ describe('MessagePage async request ownership', () => {
     const secondRow = await screen.findByRole('row', { name: /instance-message/ });
     await user.click(within(secondRow).getByRole('button', { name: /轨迹/ }));
     const secondDialog = await screen.findByRole('dialog', { name: '消息详情' });
+    expect(within(secondDialog).getByPlaceholderText('轨迹 Topic（留空使用默认）')).toHaveValue(
+      'TRACE_B',
+    );
+  });
+
+  it('loads the new account trace topic when the browser account changes', async () => {
+    localStorage.setItem('rocketmq-studio-message-trace-topic:user-id%3A12:1', 'TRACE_A');
+    localStorage.setItem('rocketmq-studio-message-trace-topic:user-id%3A13:1', 'TRACE_B');
+    useAuthStore.setState({ user: 'operator-a', userId: 12, admin: false });
+    serviceMocks.queryMessages.mockResolvedValue([createMessage('account-message')]);
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    renderPage();
+
+    const openTrace = async () => {
+      await selectTopic(user);
+      await user.click(screen.getByRole('button', { name: /^search查询$/ }));
+      const row = await screen.findByRole('row', { name: /account-message/ });
+      await user.click(within(row).getByRole('button', { name: /轨迹/ }));
+      return screen.findByRole('dialog', { name: '消息详情' });
+    };
+
+    const firstDialog = await openTrace();
+    expect(within(firstDialog).getByPlaceholderText('轨迹 Topic（留空使用默认）')).toHaveValue(
+      'TRACE_A',
+    );
+
+    act(() => useAuthStore.setState({ user: 'operator-b', userId: 13, admin: false }));
+    const secondDialog = await openTrace();
     expect(within(secondDialog).getByPlaceholderText('轨迹 Topic（留空使用默认）')).toHaveValue(
       'TRACE_B',
     );

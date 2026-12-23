@@ -15,9 +15,10 @@
  * limitations under the License.
  */
 
-import { act, renderHook } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { LlmConfig } from '../../../api/llm';
+import type { LlmConfig, LlmModelsResult } from '../../../api/llm';
 import { useLlmRuntime } from './useLlmRuntime';
 
 vi.mock('../../../api/llm', () => ({
@@ -32,10 +33,12 @@ const modelsMock = vi.mocked(getLlmModels);
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
     resolve = res;
+    reject = rej;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 const config: LlmConfig = {
@@ -63,6 +66,114 @@ describe('useLlmRuntime', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it.each([{ catalog: [] }, { catalog: [{ id: 'gpt-test' }] }])(
+    'preservesHandoffModelOptionsWhenCatalogCompletesTest: %j',
+    async ({ catalog }) => {
+      const pending = deferred<LlmModelsResult>();
+      configMock.mockResolvedValue(config);
+      modelsMock.mockReturnValue(pending.promise);
+      const { result, rerender } = render(true);
+      await waitFor(() => expect(modelsMock).toHaveBeenCalledTimes(1));
+      act(() => result.current.selectModel('handoff-model'));
+
+      await act(async () => pending.resolve({ status: 0, data: catalog }));
+      expect(result.current.modelOptions).toContainEqual({
+        value: 'handoff-model',
+        label: 'handoff-model',
+      });
+      expect(result.current.selectedModel).toBe('handoff-model');
+      expect(result.current.modelOptions).toContainEqual({ value: 'gpt-test', label: 'gpt-test' });
+
+      act(() => result.current.setSelectedModel('gpt-test'));
+      expect(result.current.modelOptions.some((option) => option.value === 'handoff-model')).toBe(
+        true,
+      );
+      rerender({ enabled: false });
+      expect(result.current.modelOptions).toEqual([]);
+      expect(result.current.selectedModel).toBe('');
+    },
+  );
+
+  it('doesNotDuplicateHandoffModelAlreadyInCatalogTest', async () => {
+    const pending = deferred<LlmModelsResult>();
+    configMock.mockResolvedValue(config);
+    modelsMock.mockReturnValue(pending.promise);
+    const { result } = render(true);
+    await waitFor(() => expect(modelsMock).toHaveBeenCalledTimes(1));
+    act(() => result.current.selectModel('gpt-test'));
+    await act(async () => pending.resolve({ status: 0, data: [{ id: 'gpt-test' }] }));
+    expect(result.current.modelOptions).toEqual([{ value: 'gpt-test', label: 'gpt-test' }]);
+  });
+
+  it('ignoresConfigCompletionAndDoesNotLoadModelsAfterUnmountTest', async () => {
+    const pending = deferred<LlmConfig>();
+    configMock.mockReturnValue(pending.promise);
+    modelsMock.mockResolvedValue({ status: 0, data: [] });
+    const onEngine = vi.fn();
+    const onError = vi.fn();
+    const { unmount } = renderHook(() => useLlmRuntime({ enabled: true, onEngine, onError }));
+    expect(configMock).toHaveBeenCalledTimes(1);
+
+    unmount();
+    await act(async () => pending.resolve(config));
+
+    expect(onEngine).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(modelsMock).not.toHaveBeenCalled();
+  });
+
+  it('ignoresConfigFailureAfterUnmountTest', async () => {
+    const pending = deferred<LlmConfig>();
+    configMock.mockReturnValue(pending.promise);
+    const onError = vi.fn();
+    const { unmount } = renderHook(() => useLlmRuntime({ enabled: true, onError }));
+
+    unmount();
+    await act(async () => pending.reject(new Error('late config failure')));
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(modelsMock).not.toHaveBeenCalled();
+  });
+
+  it('ignoresModelCatalogFailureAfterUnmountTest', async () => {
+    const pending = deferred<LlmModelsResult>();
+    configMock.mockResolvedValue(config);
+    modelsMock.mockReturnValue(pending.promise);
+    const onEngine = vi.fn();
+    const onError = vi.fn();
+    const { unmount } = renderHook(() => useLlmRuntime({ enabled: true, onEngine, onError }));
+    await act(async () => {});
+    expect(onEngine).toHaveBeenCalledWith('http');
+    expect(modelsMock).toHaveBeenCalledTimes(1);
+
+    unmount();
+    await act(async () => pending.reject(new Error('late models failure')));
+
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('keepsTheActiveStrictModeLoadAfterEffectCleanupTest', async () => {
+    const superseded = deferred<LlmConfig>();
+    const active = deferred<LlmConfig>();
+    configMock.mockReturnValueOnce(superseded.promise).mockReturnValueOnce(active.promise);
+    modelsMock.mockResolvedValue({ status: 0, data: [{ id: 'active-model' }] });
+    const onEngine = vi.fn();
+    const { result } = renderHook(() => useLlmRuntime({ enabled: true, onEngine }), {
+      wrapper: StrictMode,
+    });
+    expect(configMock).toHaveBeenCalledTimes(2);
+
+    await act(async () => active.resolve({ ...config, engine: 'qoder', model: 'active-model' }));
+    expect(result.current.selectedModel).toBe('active-model');
+    expect(result.current.modelsLoading).toBe(false);
+    expect(result.current.llmReady).toBe(true);
+
+    await act(async () => superseded.resolve(config));
+    expect(onEngine).toHaveBeenCalledExactlyOnceWith('qoder');
+    expect(modelsMock).toHaveBeenCalledTimes(1);
+    expect(result.current.config?.engine).toBe('qoder');
   });
 
   it('a late response for a disabled runtime never repopulates the state', async () => {
@@ -107,6 +218,29 @@ describe('useLlmRuntime', () => {
     expect(result.current.modelOptions).toEqual([]);
     expect(result.current.llmReady).toBe(false);
     expect(modelsMock).not.toHaveBeenCalled();
+  });
+
+  it('surfaces the failed load for the page and clears it on a successful reload', async () => {
+    configMock.mockRejectedValueOnce(new Error('runtime unavailable'));
+    const onError = vi.fn();
+
+    const { result } = renderHook(() => useLlmRuntime({ enabled: true, onError }));
+    await act(async () => {});
+
+    // The caller used to get the failure as a toast callback only, so nothing on the page could
+    // say why the composer was dead or offer a retry.
+    expect(result.current.error).toBe('runtime unavailable');
+    expect(result.current.llmReady).toBe(false);
+    expect(onError).toHaveBeenCalledTimes(1);
+
+    configMock.mockResolvedValue(config);
+    modelsMock.mockResolvedValue({ status: 0, data: [{ id: 'gpt-test' }] });
+    await act(async () => {
+      await result.current.reload();
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.llmReady).toBe(true);
   });
 
   it('keeps the last request winning when reload overlaps', async () => {

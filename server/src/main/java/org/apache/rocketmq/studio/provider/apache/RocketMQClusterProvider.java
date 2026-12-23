@@ -16,6 +16,7 @@
  */
 package org.apache.rocketmq.studio.provider.apache;
 
+import org.apache.rocketmq.remoting.protocol.ResponseCode;
 import org.apache.rocketmq.remoting.protocol.body.ClusterInfo;
 import org.apache.rocketmq.remoting.protocol.body.Connection;
 import org.apache.rocketmq.remoting.protocol.body.ConsumerConnection;
@@ -33,6 +34,7 @@ import org.apache.rocketmq.studio.common.domain.enums.BrokerStatus;
 import org.apache.rocketmq.studio.common.domain.enums.ClusterStatus;
 import org.apache.rocketmq.studio.common.domain.enums.ClusterType;
 import org.apache.rocketmq.studio.common.util.BrokerRuntimeStats;
+import org.apache.rocketmq.studio.common.util.MqResponseCodes;
 import org.apache.rocketmq.tools.admin.MQAdminExt;
 import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Service;
@@ -42,9 +44,11 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 /**
@@ -112,7 +116,12 @@ public class RocketMQClusterProvider implements ClusterProvider {
 
 
                 List<ClusterVO> clusters = new ArrayList<>();
-                for (Map.Entry<String, Set<String>> entry : clusterAddrTable.entrySet()) {
+                // A HashMap iterates deterministically for a given key set, but nothing agrees
+                // on that order across the providers; sort by cluster name so the discovered list
+                // matches the ordering RealClusterProvider already applies to its own table walk.
+                List<Map.Entry<String, Set<String>>> entries = new ArrayList<>(clusterAddrTable.entrySet());
+                entries.sort(Map.Entry.comparingByKey());
+                for (Map.Entry<String, Set<String>> entry : entries) {
                     String clusterName = entry.getKey();
                     Set<String> brokerNames = entry.getValue();
 
@@ -141,6 +150,12 @@ public class RocketMQClusterProvider implements ClusterProvider {
         String namesrvAddr = resolveNamesrvAddr(instanceId);
         if (!StringUtils.hasText(namesrvAddr)) {
             log.debug("NameServer address not configured, cannot refresh cluster detail");
+            return null;
+        }
+
+        String configuredCluster = StringUtils.hasText(instanceId)
+                ? runtimeAdminClientResolver.configuredClusterName(instanceId) : null;
+        if (configuredCluster != null && !configuredCluster.equals(clusterId)) {
             return null;
         }
 
@@ -178,19 +193,62 @@ public class RocketMQClusterProvider implements ClusterProvider {
     @Override
     public List<ProxyVO> discoverProxies(String instanceId) {
         if (!StringUtils.hasText(instanceId)) throw new BusinessException(400, "Instance is required");
-        return runtimeAdminClientResolver.execute(instanceId, this::discoverProxiesViaHeartbeatSyncer);
+        String configuredCluster = runtimeAdminClientResolver.configuredClusterName(instanceId);
+        return runtimeAdminClientResolver.execute(instanceId, admin -> {
+            if (configuredCluster == null) {
+                return discoverProxiesViaHeartbeatSyncer(admin, null);
+            }
+            ClusterInfo info = admin.examineBrokerClusterInfo();
+            Map<String, Set<String>> clusters = info == null ? null : info.getClusterAddrTable();
+            Set<String> members = clusters == null ? null : clusters.get(configuredCluster);
+            if (info == null || info.getBrokerAddrTable() == null || members == null) {
+                // The caliber discoverClustersAt keeps: a topology or a cluster membership the
+                // NameServer does not report is an empty discovery, not a failure — only the RPC
+                // failure below throws.
+                return Collections.emptyList();
+            }
+            // A NameServer may serve several physical clusters. Query only the selected
+            // cluster's brokers instead of letting the global group lookup choose one.
+            Map<String, ProxyVO> proxies = new TreeMap<>();
+            for (String brokerName : new TreeSet<>(members)) {
+                BrokerData broker = info.getBrokerAddrTable().get(brokerName);
+                if (broker == null || broker.getBrokerAddrs() == null || broker.getBrokerAddrs().isEmpty()) {
+                    continue;
+                }
+                String address = broker.selectBrokerAddr();
+                if (StringUtils.hasText(address)) {
+                    for (ProxyVO proxy : discoverProxiesViaHeartbeatSyncer(admin, address)) {
+                        proxies.putIfAbsent(proxy.getAddr(), proxy);
+                    }
+                }
+            }
+            return new ArrayList<>(proxies.values());
+        });
     }
 
     @Override
     public List<BrokerVO> discoverBrokers(String instanceId, String brokerName) {
+        String configuredCluster = runtimeAdminClientResolver.configuredClusterName(instanceId);
         return runtimeAdminClientResolver.execute(instanceId, admin -> {
             ClusterInfo info = admin.examineBrokerClusterInfo();
             if (info == null || info.getBrokerAddrTable() == null)
                 throw new BusinessException(503, "Broker topology is unavailable");
             Map<String, BrokerData> table = info.getBrokerAddrTable();
-            if (brokerName != null && !table.containsKey(brokerName))
-                throw new BusinessException(404, "Broker not found in Instance: " + brokerName);
-            Set<String> names = brokerName == null ? new java.util.TreeSet<>(table.keySet()) : Set.of(brokerName);
+            Set<String> names = new TreeSet<>(table.keySet());
+            if (configuredCluster != null) {
+                Map<String, Set<String>> clusters = info.getClusterAddrTable();
+                if (clusters == null || clusters.containsKey(configuredCluster)
+                        && clusters.get(configuredCluster) == null) {
+                    throw new BusinessException(503, "Broker cluster membership is unavailable");
+                }
+                names.retainAll(clusters.getOrDefault(configuredCluster, Set.of()));
+            }
+            if (brokerName != null) {
+                if (!names.contains(brokerName)) {
+                    throw new BusinessException(404, "Broker not found in Instance: " + brokerName);
+                }
+                names = Set.of(brokerName);
+            }
             return buildBrokerList(admin, names, table);
         });
     }
@@ -209,8 +267,6 @@ public class RocketMQClusterProvider implements ClusterProvider {
                 .proxies(Collections.emptyList())
                 .nameServers(nameServers != null ? nameServers : Collections.emptyList())
                 .tpsHistory(Collections.emptyList())
-                .topicCount(0)
-                .groupCount(0)
                 .build();
         cluster.setId(clusterName);
         return cluster;
@@ -223,7 +279,9 @@ public class RocketMQClusterProvider implements ClusterProvider {
             return brokers;
         }
 
-        for (String brokerName : brokerNames) {
+        // brokerNames is a deserialised HashSet, so its iteration order is hash order while
+        // RealClusterProvider lists a cluster's brokers by name; walk a sorted copy so the views agree.
+        for (String brokerName : new TreeSet<>(brokerNames)) {
             BrokerData brokerData = brokerAddrTable.get(brokerName);
             if (brokerData == null || brokerData.getBrokerAddrs() == null) {
                 continue;
@@ -301,7 +359,9 @@ public class RocketMQClusterProvider implements ClusterProvider {
                     if (Double.isFinite(parsedRatio) && parsedRatio >= 0) {
                         // RocketMQ exposes commitLogDiskRatio as a fraction in [0, 1],
                         // while BrokerVO and the web progress bars use percentage points.
-                        builder.diskUsage(parsedRatio * 100D);
+                        // Scaled in whole tenths: 0.29 * 100 is 28.999999999999996 in binary
+                        // floating point, and the web renders that number verbatim.
+                        builder.diskUsage(Math.round(parsedRatio * 1000D) / 10D);
                     }
                 } catch (NumberFormatException ignored) {
                     // keep default
@@ -363,10 +423,11 @@ public class RocketMQClusterProvider implements ClusterProvider {
         return adminFactory.execute(namesrvAddr, null, action);
     }
 
-    private List<ProxyVO> discoverProxiesViaHeartbeatSyncer(MQAdminExt admin) {
+    private List<ProxyVO> discoverProxiesViaHeartbeatSyncer(MQAdminExt admin, String brokerAddress) {
         try {
-            ConsumerConnection connection =
-                    admin.examineConsumerConnectionInfo(HEARTBEAT_SYNCER_CONSUMER_GROUP);
+            ConsumerConnection connection = brokerAddress == null
+                    ? admin.examineConsumerConnectionInfo(HEARTBEAT_SYNCER_CONSUMER_GROUP)
+                    : admin.examineConsumerConnectionInfo(HEARTBEAT_SYNCER_CONSUMER_GROUP, brokerAddress);
             if (connection == null || connection.getConnectionSet() == null) {
                 return Collections.emptyList();
             }
@@ -394,9 +455,18 @@ public class RocketMQClusterProvider implements ClusterProvider {
             }
             return proxies;
         } catch (Exception e) {
-            log.debug("No proxy discovered via heartbeat syncer group {}: {}",
+            if (MqResponseCodes.hasResponseCode(e, ResponseCode.CONSUMER_NOT_ONLINE, ResponseCode.TOPIC_NOT_EXIST)) {
+                // A known absent heartbeat-syncer group means no Proxy is observable right now.
+                // This is the grading ProxyConsumerResolver already applies to the same call.
+                log.debug("No proxy discovered via heartbeat syncer group {}: {}",
+                        HEARTBEAT_SYNCER_CONSUMER_GROUP, e.getMessage());
+                return Collections.emptyList();
+            }
+            // An unreachable broker or NameServer is not an empty Proxy inventory: reporting it as
+            // one tells the caller the cluster runs no Proxy at all.
+            log.warn("Failed to discover proxies via heartbeat syncer group {}: {}",
                     HEARTBEAT_SYNCER_CONSUMER_GROUP, e.getMessage());
-            return Collections.emptyList();
+            throw new BusinessException(502, "Failed to discover proxies: " + rootMessage(e));
         }
     }
 
@@ -407,9 +477,12 @@ public class RocketMQClusterProvider implements ClusterProvider {
         }
 
         String[] addrs = namesrvAddr.split("[;,]");
+        Set<String> seen = new LinkedHashSet<>();
         for (String addr : addrs) {
             String trimmed = addr.trim();
-            if (!trimmed.isEmpty()) {
+            if (!trimmed.isEmpty() && seen.add(trimmed)) {
+                // Deduplicate: the admin connection treats a repeated segment as one node, so
+                // the reported rows must not repeat it either.
                 nameServers.add(NameServerVO.builder()
                         .addr(trimmed)
                         .status(ClusterStatus.healthy)

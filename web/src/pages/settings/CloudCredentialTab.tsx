@@ -17,6 +17,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Alert,
   Button,
   Input,
   Descriptions,
@@ -34,6 +35,7 @@ import { DeleteOutlined, DownloadOutlined, EditOutlined, PlusOutlined } from '@a
 import type { ColumnsType } from 'antd/es/table';
 import { MagnifyingGlass } from '@phosphor-icons/react';
 import { useLang } from '../../i18n/LangContext';
+import { useCanWriteSettings } from '../../hooks/useCanWriteSettings';
 
 import {
   createCloudCredential,
@@ -44,7 +46,8 @@ import {
 } from '../../api/cloudCredential';
 import type { CloudCredential } from '../../api/cloudCredential';
 import type { InstanceVendor } from '../../api/instance';
-import { downloadBlob } from '../../utils/download';
+import { describeApiError } from '../../utils/apiError';
+import { downloadBlob, localExportDateStamp } from '../../utils/download';
 
 const vendorTagColor: Record<string, string> = {
   ALIYUN: 'orange',
@@ -63,6 +66,10 @@ interface CredentialFormValues {
 
 export const CloudCredentialTab = () => {
   const { t } = useLang();
+  // Credential writes are admin-only (POST/PUT/DELETE fall through to the admin requirement in
+  // AuthInterceptor), so a reader's save or delete could only ever come back 403. The controls stay
+  // disabled instead, the same way the other settings tabs treat the writes they own.
+  const canWriteSettings = useCanWriteSettings();
   const [credentials, setCredentials] = useState<CloudCredential[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -71,13 +78,17 @@ export const CloudCredentialTab = () => {
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadedQueryKey, setLoadedQueryKey] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCredential, setEditingCredential] = useState<CloudCredential | null>(null);
   const [form] = Form.useForm<CredentialFormValues>();
   const [submitting, setSubmitting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const requestSeqRef = useRef(0);
+  const [deleteRefreshVersion, setDeleteRefreshVersion] = useState(0);
   const submitInFlightRef = useRef(false);
+  const queryKey = JSON.stringify([vendorFilter, debouncedSearch, page, pageSize]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 300);
@@ -89,13 +100,14 @@ export const CloudCredentialTab = () => {
     Promise.resolve().then(() => {
       if (requestId === requestSeqRef.current) {
         setLoading(true);
+        setLoadFailed(false);
       }
     });
     return (async () => {
       try {
         const result = await listCloudCredentials(vendorFilter, debouncedSearch, page, pageSize);
         if (requestId !== requestSeqRef.current) return;
-        if (result.items.length === 0 && result.total > 0 && page > 1) {
+        if (result.items.length === 0 && page > 1) {
           const lastPage = Math.max(1, Math.ceil(result.total / result.size));
           if (page > lastPage) {
             setPage(lastPage);
@@ -104,9 +116,13 @@ export const CloudCredentialTab = () => {
         }
         setCredentials(result.items);
         setTotal(result.total);
+        setLoadedQueryKey(queryKey);
       } catch {
         if (requestId === requestSeqRef.current) {
-          message.error(t('settings.credentialLoadFailed'));
+          setCredentials([]);
+          setTotal(0);
+          setLoadedQueryKey(null);
+          setLoadFailed(true);
         }
       } finally {
         if (requestId === requestSeqRef.current) {
@@ -114,11 +130,11 @@ export const CloudCredentialTab = () => {
         }
       }
     })();
-  }, [debouncedSearch, page, pageSize, t, vendorFilter]);
+  }, [debouncedSearch, page, pageSize, queryKey, vendorFilter]);
 
   useEffect(() => {
     void loadCredentials();
-  }, [loadCredentials]);
+  }, [loadCredentials, deleteRefreshVersion]);
 
   useEffect(
     () => () => {
@@ -143,10 +159,12 @@ export const CloudCredentialTab = () => {
       const csv = await exportCloudCredentials(vendorFilter, debouncedSearch);
       downloadBlob(
         new Blob([csv], { type: 'text/csv;charset=utf-8' }),
-        `rocketmq-cloud-credentials-${new Date().toISOString().slice(0, 10)}.csv`,
+        `rocketmq-cloud-credentials-${localExportDateStamp()}.csv`,
       );
-    } catch {
-      message.error(t('settings.credentialExportFailed'));
+    } catch (error) {
+      // A refused export (for example above the server's record cap) names the reason and the
+      // only actionable step; the generic retry advice can never succeed for the same filters.
+      message.error(describeApiError(error, t('settings.credentialExportFailed')));
     } finally {
       setExporting(false);
     }
@@ -169,6 +187,8 @@ export const CloudCredentialTab = () => {
   };
 
   const openEditModal = (credential: CloudCredential) => {
+    if (loading || loadFailed || search.trim() !== debouncedSearch || loadedQueryKey !== queryKey)
+      return;
     setEditingCredential(credential);
     form.setFieldsValue({
       name: credential.name,
@@ -179,6 +199,7 @@ export const CloudCredentialTab = () => {
   };
 
   const handleSubmit = async () => {
+    if (!canWriteSettings) return;
     if (submitInFlightRef.current) return;
     submitInFlightRef.current = true;
     setSubmitting(true);
@@ -218,20 +239,23 @@ export const CloudCredentialTab = () => {
   };
 
   const handleDelete = async (credential: CloudCredential) => {
+    if (!canWriteSettings) return;
+    if (loading || loadFailed || search.trim() !== debouncedSearch || loadedQueryKey !== queryKey)
+      return;
     try {
       await deleteCloudCredential(credential.id);
-      const remainingOnPage = credentials.length - 1;
-      if (remainingOnPage === 0 && page > 1) {
-        setPage(page - 1);
-      } else {
-        await loadCredentials();
-      }
+      // Refresh through the effect so a completed deletion uses the current filters/page,
+      // not the query captured when the operator confirmed it. The latest total clamps pages.
+      setDeleteRefreshVersion((version) => version + 1);
       message.success(t('settings.credentialDeleted'));
     } catch {
       message.error(t('settings.credentialDeleteFailed'));
     }
   };
 
+  const filtersPending = search.trim() !== debouncedSearch;
+  const queryMismatch = loadedQueryKey !== queryKey;
+  const staleActionsDisabled = loading || loadFailed || filtersPending || queryMismatch;
   const columns: ColumnsType<CloudCredential> = [
     { title: t('common.name'), dataIndex: 'name', key: 'name' },
     {
@@ -260,6 +284,7 @@ export const CloudCredentialTab = () => {
             type="link"
             size="small"
             icon={<EditOutlined />}
+            disabled={staleActionsDisabled || !canWriteSettings}
             onClick={() => openEditModal(record)}
           >
             {t('common.edit')}
@@ -270,7 +295,13 @@ export const CloudCredentialTab = () => {
             okText={t('settings.confirmAction')}
             cancelText={t('common.cancel')}
           >
-            <Button type="link" size="small" danger icon={<DeleteOutlined />}>
+            <Button
+              type="link"
+              size="small"
+              danger
+              icon={<DeleteOutlined />}
+              disabled={staleActionsDisabled || !canWriteSettings}
+            >
               {t('common.delete')}
             </Button>
           </Popconfirm>
@@ -315,18 +346,30 @@ export const CloudCredentialTab = () => {
             type="primary"
             icon={<PlusOutlined />}
             onClick={openCreateModal}
-            disabled={loading}
+            disabled={
+              loading || filtersPending || (queryMismatch && !loadFailed) || !canWriteSettings
+            }
           >
             {t('settings.addCredential')}
           </Button>
         </Flex>
       </Flex>
 
+      {loadFailed && (
+        <Alert
+          type="error"
+          showIcon
+          message={t('settings.credentialLoadFailed')}
+          action={<Button onClick={() => void loadCredentials()}>{t('common.retry')}</Button>}
+          style={{ marginBottom: 16 }}
+        />
+      )}
+
       <Table<CloudCredential>
         columns={columns}
         dataSource={credentials}
         rowKey="id"
-        loading={loading}
+        loading={loading || filtersPending || (queryMismatch && !loadFailed)}
         pagination={{
           current: page,
           pageSize,
@@ -351,6 +394,7 @@ export const CloudCredentialTab = () => {
         open={modalOpen}
         onCancel={closeModal}
         onOk={() => void handleSubmit()}
+        okButtonProps={{ disabled: !canWriteSettings }}
         confirmLoading={submitting}
         closable={!submitting}
         maskClosable={!submitting}

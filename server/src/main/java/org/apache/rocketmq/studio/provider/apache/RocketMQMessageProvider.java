@@ -22,6 +22,7 @@ import org.apache.rocketmq.client.consumer.PullResult;
 import org.apache.rocketmq.client.consumer.PullStatus;
 import org.apache.rocketmq.client.trace.TraceConstants;
 import org.apache.rocketmq.common.MixAll;
+import org.apache.rocketmq.common.message.MessageClientExt;
 import org.apache.rocketmq.common.message.MessageConst;
 import org.apache.rocketmq.common.message.MessageDecoder;
 import org.apache.rocketmq.common.message.MessageExt;
@@ -366,114 +367,127 @@ public class RocketMQMessageProvider implements MessageProvider {
     private MessageQueryResult queryByTopic(String instanceId, String topic, String tag,
                                             long begin, long end, int limit) {
         int resultLimit = Math.min(limit, TOPIC_QUERY_HARD_CAP);
-        return runtimeAdminClientResolver.executePullConsumer(instanceId, consumer -> {
-            PriorityQueue<MessageRecordVO> newestMessages = new PriorityQueue<>(TOPIC_QUERY_ORDER);
-            boolean mayBeTruncated = false;
-            try {
-                Set<MessageQueue> queues = consumer.fetchSubscribeMessageQueues(topic);
-                if (queues == null || queues.isEmpty()) {
-                    return MessageQueryResult.complete(Collections.emptyList());
+        return runtimeAdminClientResolver.executePullConsumer(instanceId,
+                consumer -> scanTopicMessages(consumer, topic, tag, begin, end, resultLimit));
+    }
+
+    private MessageQueryResult scanTopicMessages(DefaultMQPullConsumer consumer, String topic, String tag,
+                                                 long begin, long end, int resultLimit) {
+        PriorityQueue<MessageRecordVO> newestMessages = new PriorityQueue<>(TOPIC_QUERY_ORDER);
+        boolean mayBeTruncated = false;
+        try {
+            Set<MessageQueue> queues = consumer.fetchSubscribeMessageQueues(topic);
+            if (queues == null || queues.isEmpty()) {
+                return MessageQueryResult.complete(Collections.emptyList());
+            }
+            for (MessageQueue queue : queues) {
+                TopicQueueScanPlan scanPlan = buildTopicQueueScanPlan(consumer, queue, begin, end);
+                if (scanPlan.isEmpty()) {
+                    continue;
                 }
-                for (MessageQueue queue : queues) {
-                    TopicQueueScanPlan scanPlan = buildTopicQueueScanPlan(consumer, queue, begin, end);
-                    if (scanPlan.isEmpty()) {
+                if (scanPlan.truncated()) {
+                    log.info("Truncate topic query for {} queue {} to offsets [{}..{}) within the guarded tail budget",
+                            topic, queue, scanPlan.startOffset(), scanPlan.endOffsetExclusive());
+                    mayBeTruncated = true;
+                }
+                int consecutiveIllegalOffsets = 0;
+                int pullAttempts = 0;
+                long offset = scanPlan.startOffset();
+                while (offset < scanPlan.endOffsetExclusive()) {
+                    if (++pullAttempts > MAX_PULL_ATTEMPTS_PER_QUEUE) {
+                        log.warn("Stop topic query for {} because queue {} exhausted the guarded pull budget at offset {}",
+                                topic, queue, offset);
+                        break;
+                    }
+                    PullResult pullResult = consumer.pull(queue, "*", offset, TOPIC_PULL_BATCH_SIZE);
+                    if (pullResult == null) {
+                        log.warn("Stop topic query for {} because queue {} returned no pull result", topic, queue);
+                        break;
+                    }
+                    long nextOffset = pullResult.getNextBeginOffset();
+                    if (nextOffset <= offset) {
+                        log.warn("Stop topic query for {} because queue {} did not advance offset {}", topic, queue, offset);
+                        break;
+                    }
+                    offset = Math.min(nextOffset, scanPlan.endOffsetExclusive());
+                    if (pullResult.getPullStatus() == PullStatus.OFFSET_ILLEGAL) {
+                        // The broker returned a corrected offset in nextBeginOffset because
+                        // the requested offset is no longer valid (expired, compacted, or
+                        // before the queue's minimum offset). Retry from the corrected
+                        // position instead of abandoning the queue -- otherwise messages
+                        // that still exist after the corrected offset are silently dropped.
+                        if (++consecutiveIllegalOffsets > MAX_CONSECUTIVE_OFFSET_ILLEGAL) {
+                            log.warn("Stop topic query for {} because queue {} returned OFFSET_ILLEGAL "
+                                    + "{} times consecutively, giving up at offset {}", topic, queue,
+                                    consecutiveIllegalOffsets, offset);
+                            break;
+                        }
+                        log.debug("Offset was illegal for queue {} in topic {}, retrying from {}",
+                                queue, topic, offset);
                         continue;
                     }
-                    if (scanPlan.truncated()) {
-                        mayBeTruncated = true;
-                        log.info("Truncate topic query for {} queue {} to offsets [{}..{}) within the guarded tail budget",
-                                topic, queue, scanPlan.startOffset(), scanPlan.endOffsetExclusive());
+                    if (pullResult.getPullStatus() == PullStatus.NO_MATCHED_MSG) {
+                        // The broker can skip removed messages even for a wildcard pull.
+                        // An advancing empty batch is not the end of the queue.
+                        consecutiveIllegalOffsets = 0;
+                        continue;
                     }
-                    int consecutiveIllegalOffsets = 0;
-                    int pullAttempts = 0;
-                    for (long offset = scanPlan.startOffset(); offset < scanPlan.endOffsetExclusive(); ) {
-                        if (++pullAttempts > MAX_PULL_ATTEMPTS_PER_QUEUE) {
-                            mayBeTruncated = true;
-                            log.warn("Stop topic query for {} because queue {} exhausted the guarded pull budget at offset {}",
-                                    topic, queue, offset);
-                            break;
-                        }
-                        PullResult pullResult = consumer.pull(queue, "*", offset, TOPIC_PULL_BATCH_SIZE);
-                        if (pullResult == null) {
-                            mayBeTruncated = true;
-                            log.warn("Stop topic query for {} because queue {} returned no pull result", topic, queue);
-                            break;
-                        }
-                        long nextOffset = pullResult.getNextBeginOffset();
-                        if (nextOffset <= offset) {
-                            mayBeTruncated = true;
-                            log.warn("Stop topic query for {} because queue {} did not advance offset {}", topic, queue, offset);
-                            break;
-                        }
-                        offset = Math.min(nextOffset, scanPlan.endOffsetExclusive());
-                        if (pullResult.getPullStatus() == PullStatus.OFFSET_ILLEGAL) {
-                            // The broker returned a corrected offset in nextBeginOffset because
-                            // the requested offset is no longer valid (expired, compacted, or
-                            // before the queue's minimum offset). Retry from the corrected
-                            // position instead of abandoning the queue -- otherwise messages
-                            // that still exist after the corrected offset are silently dropped.
-                            if (++consecutiveIllegalOffsets > MAX_CONSECUTIVE_OFFSET_ILLEGAL) {
-                                mayBeTruncated = true;
-                                log.warn("Stop topic query for {} because queue {} returned OFFSET_ILLEGAL "
-                                        + "{} times consecutively, giving up at offset {}", topic, queue,
-                                        consecutiveIllegalOffsets, offset);
-                                break;
-                            }
-                            log.debug("Offset was illegal for queue {} in topic {}, retrying from {}",
-                                    queue, topic, offset);
+                    if (pullResult.getPullStatus() == null
+                            || pullResult.getPullStatus() == PullStatus.FOUND && pullResult.getMsgFoundList() == null) {
+                        // An advancing offset alone cannot certify the last batch if its payload is missing.
+                        mayBeTruncated = true;
+                        break;
+                    }
+                    if (pullResult.getPullStatus() != PullStatus.FOUND) {
+                        break;
+                    }
+                    consecutiveIllegalOffsets = 0;
+                    for (MessageExt messageExt : pullResult.getMsgFoundList()) {
+                        if (messageExt.getStoreTimestamp() < begin
+                                || messageExt.getStoreTimestamp() > end) {
                             continue;
                         }
-                        PullStatus pullStatus = pullResult.getPullStatus();
-                        boolean malformedResponse = pullStatus == null
-                                || pullStatus == PullStatus.FOUND && pullResult.getMsgFoundList() == null;
-                        if (pullStatus != PullStatus.FOUND || pullResult.getMsgFoundList() == null) {
-                            if (malformedResponse) {
-                                // A null status or FOUND with no message list is a malformed broker
-                                // response. It is not equivalent to an exhausted queue because
-                                // messages may have been omitted from the response.
-                                mayBeTruncated = true;
-                            }
-                            break;
+                        if (!matchesTag(messageExt, tag)) {
+                            continue;
                         }
-                        consecutiveIllegalOffsets = 0;
-                        for (MessageExt messageExt : pullResult.getMsgFoundList()) {
-                            if (messageExt.getStoreTimestamp() < begin
-                                    || messageExt.getStoreTimestamp() > end) {
-                                continue;
-                            }
-                            if (!matchesTag(messageExt, tag)) {
-                                continue;
-                            }
-                            if (newestMessages.size() >= resultLimit) {
-                                mayBeTruncated = true;
-                            }
-                            addTopicQueryCandidate(newestMessages, toRecordVO(messageExt, queue.getBrokerName()), resultLimit);
+                        // A completely scanned window can contain exactly resultLimit matches.
+                        if (newestMessages.size() >= resultLimit) {
+                            mayBeTruncated = true;
                         }
+                        addTopicQueryCandidate(newestMessages, toRecordVO(messageExt, queue.getBrokerName()), resultLimit);
                     }
                 }
-            } catch (Exception e) {
-                if (isRetryTopicReadBlocked(topic, e)) {
-                    // Reading a %RETRY%<group> topic through the shared pooled pull consumer is
-                    // rejected by broker ACL (the pull consumer group must equal the retry topic's
-                    // group). We deliberately do NOT spin up a group-matched pull consumer: it would
-                    // register as a member of that real group and take part in its push-consumer
-                    // rebalance, stalling queues. Degrade to an empty result instead of failing.
-                    log.warn("queryByTopic(topic={}) skipped: reading a %RETRY% topic requires a "
-                            + "group-matched pull consumer; returning empty. cause={}", topic, e.getMessage());
-                    return MessageQueryResult.complete(Collections.emptyList());
+                // Every give-up above stops with the rest of the planned window unread; only a
+                // scan that consumed offsets up to the planned end is known to be exhaustive.
+                if (offset < scanPlan.endOffsetExclusive()) {
+                    mayBeTruncated = true;
                 }
-                if (MqResponseCodes.hasResponseCode(e, ResponseCode.TOPIC_NOT_EXIST, ResponseCode.NO_MESSAGE)) {
-                    log.info("queryByTopic(topic={}) matched nothing ({}), returning empty list", topic, e.getMessage());
-                    return MessageQueryResult.complete(Collections.emptyList());
-                }
-                log.warn("queryByTopic(topic={}) failed: {}", topic, e.getMessage());
-                throw new BusinessException(502, "Failed to query messages by topic: " + e.getMessage());
             }
-            List<MessageRecordVO> messages = newestMessages.stream()
-                    .sorted(TOPIC_QUERY_ORDER.reversed())
-                    .toList();
-            return mayBeTruncated ? MessageQueryResult.truncated(messages) : MessageQueryResult.complete(messages);
-        });
+        } catch (Exception e) {
+            if (isRetryTopicReadBlocked(topic, e)) {
+                // Reading a %RETRY%<group> topic through the shared pooled pull consumer is
+                // rejected by broker ACL (the pull consumer group must equal the retry topic's
+                // group). We deliberately do NOT spin up a group-matched pull consumer: it would
+                // register as a member of that real group and take part in its push-consumer
+                // rebalance, stalling queues. Degrade to an empty result instead of failing.
+                log.warn("queryByTopic(topic={}) skipped: reading a %RETRY% topic requires a "
+                        + "group-matched pull consumer; returning empty. cause={}", topic, e.getMessage());
+                return MessageQueryResult.complete(Collections.emptyList());
+            }
+            if (MqResponseCodes.hasResponseCode(e, ResponseCode.TOPIC_NOT_EXIST, ResponseCode.NO_MESSAGE)) {
+                log.info("queryByTopic(topic={}) matched nothing ({}), returning empty list", topic, e.getMessage());
+                return MessageQueryResult.complete(Collections.emptyList());
+            }
+            log.warn("queryByTopic(topic={}) failed: {}", topic, e.getMessage());
+            throw new BusinessException(502, "Failed to query messages by topic: " + e.getMessage());
+        }
+        List<MessageRecordVO> result = newestMessages.stream()
+                .sorted(TOPIC_QUERY_ORDER.reversed())
+                .toList();
+        // Mirrors queryByKey: once the newest-N budget is full, older candidates may have been
+        // dropped, so the scan is not known to be exhaustive.
+        return mayBeTruncated
+                ? MessageQueryResult.truncated(result) : MessageQueryResult.complete(result);
     }
 
     /**
@@ -568,12 +582,12 @@ public class RocketMQMessageProvider implements MessageProvider {
         String messageId = ResourceOwnershipGuard.requireText(request.getMsgId(), "msgId");
         Resource topicResource = ownershipGuard.topicResource(topic);
         Resource groupResource = new Resource(Kind.GROUP, group);
-        ownershipGuard.check(instance, topicResource, true);
-        ownershipGuard.check(instance, groupResource, true);
+        ownershipGuard.checkOwnerInDomain(instance, topicResource, true);
+        ownershipGuard.checkOwnerInDomain(instance, groupResource, true);
         return ownershipGuard.withOwned(instance, List.of(topicResource, groupResource), () ->
                 runtimeAdminClientResolver.execute(instance.getName(), admin -> {
-                    var topicOwner = ownershipGuard.check(instance, topicResource, true);
-                    var groupOwner = ownershipGuard.check(instance, groupResource, true);
+                    var topicOwner = ownershipGuard.checkOwnerInDomain(instance, topicResource, true);
+                    var groupOwner = ownershipGuard.checkOwnerInDomain(instance, groupResource, true);
                     if (!topicOwner.clusterId().equals(groupOwner.clusterId())) {
                         throw new BusinessException(409, "Group and topic are not in the same target cluster");
                     }
@@ -585,7 +599,15 @@ public class RocketMQMessageProvider implements MessageProvider {
                     if (message == null || !topic.equals(message.getTopic())) {
                         throw new BusinessException(409, "Message's actual topic does not match the authorized resource");
                     }
-                    requireDirectMessageTarget(target, message.getMsgId(), true);
+                    // The broker locates a message by its offset id (broker address + commitlog offset).
+                    // viewMessage hands back a MessageClientExt, whose getMsgId() prefers the client-side
+                    // UNIQ_KEY — its "port" segment is a process id, so decoding it as a physical location
+                    // fails. Both the ownership guard and the broker call therefore use the offset id, and
+                    // fall back to getMsgId() only for a plain MessageExt, where that is the offset id.
+                    String offsetMessageId = message instanceof MessageClientExt clientMessage
+                            ? clientMessage.getOffsetMsgId()
+                            : message.getMsgId();
+                    requireDirectMessageTarget(target, offsetMessageId, true);
                     if (!(message.getStoreHost() instanceof java.net.InetSocketAddress host)
                             || host.getAddress() == null
                             || !target.masters().contains(host.getAddress().getHostAddress() + ":" + host.getPort())) {
@@ -594,7 +616,7 @@ public class RocketMQMessageProvider implements MessageProvider {
                     org.apache.rocketmq.remoting.protocol.body.ConsumeMessageDirectlyResult result;
                     try {
                         result = ((DefaultMQAdminExt) admin).consumeMessageDirectly(group, client,
-                                topic, message.getMsgId());
+                                topic, offsetMessageId);
                     } catch (Exception exception) {
                         String rootMessage = rootMessage(exception);
                         // The broker answers SYSTEM_ERROR with "The Consumer <group> <client> not online"
@@ -648,7 +670,13 @@ public class RocketMQMessageProvider implements MessageProvider {
         long now = System.currentTimeMillis();
         long begin;
         long end;
-        long messageStoreTimestamp = resolveMessageStoreTimestamp(adminExt, msgId, topic);
+        MessageExt original = resolveTraceMessage(adminExt, msgId, topic);
+        long messageStoreTimestamp = original == null ? 0L : original.getStoreTimestamp();
+        // SDK traces are indexed by the producer's logical ID, not the physical offset ID.
+        // Reuse the already located message for both the trace index and context filtering.
+        String uniqueId = original == null ? null
+                : original.getProperty(MessageConst.PROPERTY_UNIQ_CLIENT_MESSAGE_ID_KEYIDX);
+        String traceMsgId = StringUtils.hasText(uniqueId) ? uniqueId : msgId;
         if (messageStoreTimestamp > 0) {
             // Derive the trace query window from the message's own store timestamp
             // instead of a hardcoded 1-hour lookback. This ensures traces for messages
@@ -669,10 +697,10 @@ public class RocketMQMessageProvider implements MessageProvider {
 
         try {
             QueryResult traceResult =
-                    adminExt.queryMessage(effectiveTraceTopic(traceTopic), msgId, TRACE_QUERY_MAX, begin, end);
+                    adminExt.queryMessage(effectiveTraceTopic(traceTopic), traceMsgId, TRACE_QUERY_MAX, begin, end);
             if (traceResult != null && traceResult.getMessageList() != null) {
                 for (MessageExt traceMessage : traceResult.getMessageList()) {
-                    parseTraceBody(traceMessage.getBody(), msgId, null, nodes, consumerStatus, true);
+                    parseTraceBody(traceMessage.getBody(), traceMsgId, null, nodes, consumerStatus, true);
                 }
             }
         } catch (BusinessException e) {
@@ -746,11 +774,11 @@ public class RocketMQMessageProvider implements MessageProvider {
     }
 
     /**
-     * Attempts to resolve the store timestamp of the original message so the trace
-     * query window can be derived from the message's own timeline rather than the
-     * current time. Returns 0 if the message cannot be located.
+     * Locates the original message for its trace identity and store timestamp. Physical offset
+     * IDs are accepted by message lookup, but SDK trace records use the UNIQ_KEY property.
+     * Returns null when the original cannot be located, retaining the supplied trace ID and window.
      */
-    private long resolveMessageStoreTimestamp(DefaultMQAdminExt adminExt, String msgId, String topic) {
+    private MessageExt resolveTraceMessage(DefaultMQAdminExt adminExt, String msgId, String topic) {
         if (StringUtils.hasText(topic)) {
             try {
                 MessageExt messageExt = null;
@@ -758,7 +786,7 @@ public class RocketMQMessageProvider implements MessageProvider {
                     messageExt = adminExt.viewMessage(topic, msgId);
                 }
                 if (messageExt != null) {
-                    return messageExt.getStoreTimestamp();
+                    return messageExt;
                 }
             } catch (Exception e) {
                 log.debug("Could not view message {} in topic {} for trace timestamp: {}",
@@ -768,12 +796,12 @@ public class RocketMQMessageProvider implements MessageProvider {
         try {
             MessageExt messageExt = viewMessageByOffsetId(adminExt, topic, msgId);
             if (messageExt != null) {
-                return messageExt.getStoreTimestamp();
+                return messageExt;
             }
         } catch (Exception e) {
             log.debug("Could not view message {} for trace timestamp: {}", msgId, e.getMessage());
         }
-        return 0L;
+        return null;
     }
 
     /**
@@ -874,11 +902,18 @@ public class RocketMQMessageProvider implements MessageProvider {
     // Pub layout (RocketMQ 5.5.0 TraceDataEncoder):
     //             type, time, region, group, topic, msgId,
     //             tags, keys, storeHost, bodyLength, costTime, msgType, offsetMsgId, isSuccess
+    // Legacy 13-field records omit offsetMsgId; newer records may append clientHost.
     private TraceNodeVO buildProduceNode(String[] f) {
+        // Match the SDK's split behavior when selecting the layout: trailing empty columns do not count.
+        int fieldCount = f.length;
+        while (fieldCount > 0 && f[fieldCount - 1].isEmpty()) {
+            fieldCount--;
+        }
+        int successIndex = fieldCount == 13 ? 12 : 13;
         return TraceNodeVO.builder()
                 .title("produce")
                 .timestamp(parseLong(field(f, 1)))
-                .status(parseBoolean(field(f, 13)) ? "finish" : "failed")
+                .status(parseBoolean(field(f, successIndex)) ? "finish" : "failed")
                 .costTime(parseLong(field(f, 10)))
                 .description("producer=" + field(f, 3) + ", storeHost=" + field(f, 8))
                 .build();

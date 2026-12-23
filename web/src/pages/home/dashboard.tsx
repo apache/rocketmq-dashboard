@@ -1,3 +1,20 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -149,11 +166,21 @@ const DashboardPage = () => {
     />
   );
 
+  // Overview reads and Prometheus queries are independent. Preserve the editor across
+  // overview loading/error states, but keep the existing cleanup on instance changes.
+  const metricsExplorer = (
+    <MetricsExplorer
+      key={selectedInstanceId === undefined ? 'unscoped' : `instance:${selectedInstanceId}`}
+      instanceId={selectedInstanceId}
+    />
+  );
+
   if (loading && !visibleDashboard) {
     return (
       <div style={{ padding: 24 }}>
         {dashboardHeader}
         <Skeleton active paragraph={{ rows: 8 }} />
+        {metricsExplorer}
       </div>
     );
   }
@@ -165,14 +192,15 @@ const DashboardPage = () => {
         <Alert
           type="error"
           showIcon
-          message="仪表盘加载失败"
-          description="无法获取集群概览，请检查网络连接后重试。"
+          message={t('dashboard.loadFailed')}
+          description={t('dashboard.loadFailedDescription')}
           action={
             <Button size="small" onClick={() => void loadDashboard()} loading={loading}>
-              重试
+              {t('common.retry')}
             </Button>
           }
         />
+        {metricsExplorer}
       </div>
     );
   }
@@ -211,9 +239,12 @@ const DashboardPage = () => {
       icon: <ThunderboltOutlined style={{ fontSize: 22, color: '#722ed1' }} />,
       color: '#722ed1',
       suffix: '',
-      detail: t('dashboard.millionMessages', {
-        n: (stats.totalMessagesToday / 1_000_000).toFixed(1),
-      }),
+      detail:
+        stats.totalMessagesToday >= 1_000_000
+          ? t('dashboard.millionMessages', { n: (stats.totalMessagesToday / 1_000_000).toFixed(1) })
+          : stats.totalMessagesToday >= 1_000
+            ? t('dashboard.thousandMessages', { n: (stats.totalMessagesToday / 1_000).toFixed(1) })
+            : t('dashboard.exactMessages', { n: stats.totalMessagesToday.toLocaleString() }),
     },
   ];
 
@@ -260,7 +291,7 @@ const DashboardPage = () => {
       dataIndex: 'brokers',
       key: 'brokers',
       width: 90,
-      align: 'center' as const,
+      align: 'right' as const,
       render: renderTopologyCount,
     },
     {
@@ -276,14 +307,14 @@ const DashboardPage = () => {
       dataIndex: 'topics',
       key: 'topics',
       width: 90,
-      align: 'center' as const,
+      align: 'right' as const,
     },
     {
       title: t('dashboard.group'),
       dataIndex: 'groups',
       key: 'groups',
       width: 90,
-      align: 'center' as const,
+      align: 'right' as const,
     },
   ];
 
@@ -385,7 +416,7 @@ const DashboardPage = () => {
       <Card
         title={t('dashboard.clusterHealth')}
         extra={<a onClick={() => navigate(clusterPagePath)}>{t('common.viewAll')}</a>}
-        styles={{ body: { padding: '0 20px 16px' } }}
+        styles={{ body: { padding: '16px 20px' } }}
       >
         <Table
           dataSource={clusters}
@@ -405,7 +436,7 @@ const DashboardPage = () => {
         />
       </Card>
 
-      <MetricsExplorer instanceId={selectedInstanceId} />
+      {metricsExplorer}
     </div>
   );
 };
