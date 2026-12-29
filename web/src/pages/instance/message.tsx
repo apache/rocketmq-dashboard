@@ -128,9 +128,25 @@ const getDefaultRange = (): [Dayjs, Dayjs] => [dayjs().subtract(2, 'day').startO
 
 /* ─── Helpers ─── */
 
-const formatBody = (body: string): string => {
+const NUMBER_TOKEN_RE = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+
+const numberTokens = (text: string): string[] => text.match(NUMBER_TOKEN_RE) ?? [];
+
+// eslint-disable-next-line react-refresh/only-export-components
+export const formatBody = (body: string): string => {
   try {
-    return JSON.stringify(JSON.parse(body), null, 2);
+    const formatted = JSON.stringify(JSON.parse(body), null, 2);
+    // JSON.parse/stringify round-trips every number through an IEEE-754 double,
+    // which silently rewrites tokens the payload never contained (int64 values
+    // beyond Number.MAX_SAFE_INTEGER, high-precision decimals, exponents).
+    // Keep the pretty-printed form only when every numeric token survives the
+    // round trip byte-for-byte; otherwise show the body verbatim.
+    const before = numberTokens(body);
+    const after = numberTokens(formatted);
+    if (before.length !== after.length || !before.every((token, i) => token === after[i])) {
+      return body;
+    }
+    return formatted;
   } catch {
     return body;
   }
@@ -412,6 +428,7 @@ const MessagePageContent = ({
   const [directConsumeGroup, setDirectConsumeGroup] = useState('');
   const [directConsumeClientId, setDirectConsumeClientId] = useState('');
   const [directConsumeSubmitting, setDirectConsumeSubmitting] = useState(false);
+  const directConsumeRequestRef = useRef<symbol | null>(null);
   // 直接消费的目标只能是在线的组与客户端，所以两个下拉的选项都来自后端实时数据：
   // 组来自消费组分页（按 onlineInstances > 0 过滤），客户端来自选中组的连接明细。
   const [onlineGroups, setOnlineGroups] = useState<ConsumerGroup[]>([]);
@@ -434,6 +451,7 @@ const MessagePageContent = ({
     () => () => {
       queryGenerationRef.current += 1;
       traceGenerationRef.current += 1;
+      directConsumeRequestRef.current = null;
     },
     [],
   );
@@ -730,6 +748,8 @@ const MessagePageContent = ({
 
   const openDetail = (record: MessageRecord, tab = 'content') => {
     traceGenerationRef.current += 1;
+    directConsumeRequestRef.current = null;
+    setDirectConsumeSubmitting(false);
     setSelectedMsg(record);
     setModalTab(tab);
     setModalOpen(true);
@@ -780,6 +800,15 @@ const MessagePageContent = ({
       if (traceGenerationRef.current !== requestGeneration) return;
       setTraceData(result);
       setTraceError(null);
+      // The tab entry reads a per-message cache, so a manual lookup has to publish its fresher
+      // result there: otherwise switching tabs and coming back re-serves the snapshot this query
+      // just superseded.
+      if (traceQueryMode === 'msgid' && selectedMsg) {
+        traceCacheRef.current.set(
+          JSON.stringify([selectedInstanceId, selectedMsg.topic, value, customTraceTopic.trim()]),
+          Promise.resolve(result),
+        );
+      }
     } catch (error) {
       if (traceGenerationRef.current === requestGeneration) {
         setTraceError(describeThrownMessage(error) || t('messagePage.traceLoadFailed'));
@@ -793,12 +822,15 @@ const MessagePageContent = ({
 
   const closeDetail = () => {
     traceGenerationRef.current += 1;
+    directConsumeRequestRef.current = null;
+    setDirectConsumeSubmitting(false);
     setModalOpen(false);
     setTraceLoading(false);
     setTraceError(null);
   };
 
   const handleDirectConsume = async () => {
+    if (directConsumeRequestRef.current !== null) return;
     if (
       !selectedInstanceId ||
       !selectedMsg ||
@@ -808,6 +840,8 @@ const MessagePageContent = ({
       message.warning(t('messagePage.directConsumeRequired'));
       return;
     }
+    const request = Symbol();
+    directConsumeRequestRef.current = request;
     setDirectConsumeSubmitting(true);
     try {
       const result = await consumeMessageDirectly({
@@ -817,6 +851,7 @@ const MessagePageContent = ({
         consumerGroup: directConsumeGroup.trim(),
         clientId: directConsumeClientId.trim(),
       });
+      if (directConsumeRequestRef.current !== request) return;
       const detail = [result.consumeResult, result.remark].filter(Boolean).join('：');
       message.info(
         t('messagePage.directConsumeResult', {
@@ -825,9 +860,14 @@ const MessagePageContent = ({
         }),
       );
     } catch (error) {
-      message.error(describeThrownMessage(error) || t('messagePage.directConsumeFailed'));
+      if (directConsumeRequestRef.current === request) {
+        message.error(describeThrownMessage(error) || t('messagePage.directConsumeFailed'));
+      }
     } finally {
-      setDirectConsumeSubmitting(false);
+      if (directConsumeRequestRef.current === request) {
+        directConsumeRequestRef.current = null;
+        setDirectConsumeSubmitting(false);
+      }
     }
   };
 
@@ -1181,13 +1221,24 @@ const MessagePageContent = ({
       key: 'consumer',
       label: t('messagePage.verify'),
       children: (
-        <Table
-          columns={consumerStatusColumns}
-          dataSource={traceData?.consumerStatus?.map((c, i) => ({ ...c, _key: i })) || []}
-          rowKey="_key"
-          pagination={false}
-          size="small"
-        />
+        <>
+          {/* Both tabs read the same trace payload, so this one has to report that request's
+              state too: an empty table for a failed or pending load reads as "no consumer groups
+              consumed this message", which is exactly the wrong conclusion. */}
+          {traceLoading ? (
+            <Typography.Text type="secondary">{t('messagePage.loadingTrace')}</Typography.Text>
+          ) : traceError ? (
+            <Alert showIcon type="warning" message={traceError} />
+          ) : (
+            <Table
+              columns={consumerStatusColumns}
+              dataSource={traceData?.consumerStatus?.map((c, i) => ({ ...c, _key: i })) || []}
+              rowKey="_key"
+              pagination={false}
+              size="small"
+            />
+          )}
+        </>
       ),
     },
   ];

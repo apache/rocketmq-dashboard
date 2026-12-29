@@ -323,6 +323,26 @@ class AliyunInstanceProviderTest {
     }
 
     @Test
+    void listConsumerGroupsPageShouldUseAliyunNativePaginationTest() {
+        stubInstance();
+        stubCallThrough();
+        when(asyncClient.listConsumerGroups(any(ListConsumerGroupsRequest.class)))
+                .thenReturn(CompletableFuture.completedFuture(groupsResponse(201L, "GID_page-3")));
+
+        var page = provider.listConsumerGroupsPage(STUDIO_INSTANCE_ID, null, 3, 100);
+
+        assertThat(page.getTotal()).isEqualTo(201L);
+        assertThat(page.getPage()).isEqualTo(3);
+        assertThat(page.getSize()).isEqualTo(100);
+        assertThat(page.getItems()).extracting(ConsumerGroupVO::getName).containsExactly("GID_page-3");
+        ArgumentCaptor<ListConsumerGroupsRequest> captor =
+                ArgumentCaptor.forClass(ListConsumerGroupsRequest.class);
+        verify(asyncClient).listConsumerGroups(captor.capture());
+        assertThat(captor.getValue().getPageNumber()).isEqualTo(3L);
+        assertThat(captor.getValue().getPageSize()).isEqualTo(100L);
+    }
+
+    @Test
     void listTopicsShouldTraversePastLegacyFivePageCapTest() {
         stubInstance();
         stubCallThrough();
@@ -347,6 +367,19 @@ class AliyunInstanceProviderTest {
         verify(asyncClient, times(6)).listTopics(captor.capture());
         assertThat(captor.getAllValues()).extracting(ListTopicsRequest::getPageNumber)
                 .containsExactly(1, 2, 3, 4, 5, 6);
+    }
+
+    @Test
+    void listTopicsShouldRejectIncompletePageWhenTotalCountRequiresMoreTest() {
+        stubInstance();
+        stubCallThrough();
+        when(asyncClient.listTopics(any(ListTopicsRequest.class))).thenReturn(CompletableFuture.completedFuture(
+                topicsResponse(2L, 1L, AliyunConverters.PAGE_SIZE, topicRow("orders", "NORMAL"))));
+
+        assertThatThrownBy(() -> provider.listTopics(STUDIO_INSTANCE_ID, null, null))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(502);
     }
 
     @Test
@@ -533,6 +566,19 @@ class AliyunInstanceProviderTest {
         verify(asyncClient, times(2)).listConsumerGroups(captor.capture());
         assertThat(captor.getAllValues()).extracting(ListConsumerGroupsRequest::getPageNumber)
                 .containsExactly(1, 2);
+    }
+
+    @Test
+    void listConsumerGroupsShouldRejectIncompletePageWhenTotalCountRequiresMoreTest() {
+        stubInstance();
+        stubCallThrough();
+        when(asyncClient.listConsumerGroups(any(ListConsumerGroupsRequest.class))).thenReturn(
+                CompletableFuture.completedFuture(groupsResponse(2L, "GID_partial")));
+
+        assertThatThrownBy(() -> provider.listConsumerGroups(STUDIO_INSTANCE_ID, null))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(502);
     }
 
     @Test

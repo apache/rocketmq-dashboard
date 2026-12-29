@@ -27,6 +27,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.rocketmq.studio.audit.OperationAuditService;
 import org.apache.rocketmq.studio.cluster.metrics.AlertingProperties;
 import org.apache.rocketmq.studio.common.domain.PageResult;
+import org.apache.rocketmq.studio.common.util.BoundedResponseBodyInterceptor;
 import org.apache.rocketmq.studio.common.util.NoRedirectClientHttpRequestFactory;
 import org.apache.rocketmq.studio.common.util.TextBounds;
 import org.apache.rocketmq.studio.common.util.UrlHostGuard;
@@ -75,6 +76,7 @@ import jakarta.mail.internet.InternetAddress;
 @Service
 public class NotificationOutboxService {
     private static final int MAX_ATTEMPTS = 5;
+    private static final int MAX_WEBHOOK_RESPONSE_BYTES = 5 * 1024 * 1024;
     private static final int BATCH_SIZE = 20;
     private static final Duration DEFAULT_CLAIM_TIMEOUT = Duration.ofMinutes(1);
     private static final Duration DEFAULT_CLAIM_RENEWAL_INTERVAL = Duration.ofSeconds(20);
@@ -149,6 +151,7 @@ public class NotificationOutboxService {
         this.alertRepository = alertRepository;
         this.operationAuditService = operationAuditService;
         this.restTemplate = restTemplate;
+        this.restTemplate.getInterceptors().add(new BoundedResponseBodyInterceptor(MAX_WEBHOOK_RESPONSE_BYTES));
         this.mailSender = mailSender;
         this.alertingProperties = alertingProperties == null ? new AlertingProperties() : alertingProperties;
         this.claimTimeout = positiveDuration(this.alertingProperties.getNotificationClaimTimeout(),
@@ -293,6 +296,14 @@ public class NotificationOutboxService {
                 succeeded.add(deliveryId);
             } catch (org.apache.rocketmq.studio.common.exception.BusinessException error) {
                 failures.put(deliveryId, error.getMessage());
+            } catch (RuntimeException error) {
+                // Each id was already committed by its own update, so an unexpected failure on one
+                // row must not discard the outcome of the ids before it (the loop's whole purpose):
+                // record it and keep going, the way every other per-item loop in this codebase does.
+                log.warn("Retrying notification delivery {} failed unexpectedly: {}",
+                        deliveryId, error.getMessage());
+                failures.put(deliveryId, error.getMessage() == null
+                        ? error.getClass().getSimpleName() : error.getMessage());
             }
         }
         return new NotificationDeliveryBulkRetryResult(succeeded, failures);
@@ -383,6 +394,17 @@ public class NotificationOutboxService {
             }
             LocalDateTime attemptStartedAt = utcNow();
             SystemAlertVO alert = loadAlert(row.getAlertId());
+            if (alert.isAcknowledged()) {
+                // The alert was acknowledged after this row was enqueued; drop the pending
+                // delivery instead of paging the operator about an alert they already own,
+                // mirroring the deleteForAcknowledgedAlerts semantics of the bulk-clear action.
+                if (heartbeat.isLeaseOwned()) {
+                    mapper.deleteById(row.getId());
+                    recordDeliverySafely(row, "DELIVER_ALERT_NOTIFICATION", "SKIPPED",
+                            "alert acknowledged before delivery");
+                }
+                return;
+            }
             LocalDateTime silenceEndsAt = silenceService.activeUntil(
                     AlertRuleVO.builder().id(alert.getRuleId()).domain(alert.getDomain()).build(),
                     alert.getInstanceId(), alert.getLabels(), attemptStartedAt);
@@ -504,9 +526,19 @@ public class NotificationOutboxService {
         }
         SimpleMailMessage message = new SimpleMailMessage();
         message.setTo(parseRecipients(settings.getEmailRecipients()));
-        message.setSubject("[RocketMQ Studio] " + alert.getTitle());
+        message.setSubject("[RocketMQ Studio] " + subjectLine(alert.getTitle()));
         message.setText(content);
         sender.send(message);
+    }
+
+    /**
+     * A mail subject is a single header line: the alert title is the rule's name verbatim, and a
+     * name carrying a line break would otherwise fold the rest of the subject into the header on
+     * the wire (its own line becomes a continuation). Collapse the breaks into spaces, the same
+     * way {@code AlertService} keeps an exported rule comment on one line.
+     */
+    private static String subjectLine(String title) {
+        return title == null ? "" : title.replaceAll("[\\r\\n]+", " ");
     }
 
     private static String[] parseRecipients(String raw) throws AddressException {

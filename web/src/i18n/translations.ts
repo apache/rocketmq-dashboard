@@ -18,6 +18,16 @@
 export type Lang = 'zh' | 'en';
 
 const translations: Record<string, Record<Lang, string>> = {
+  'consumer.stackCaptureFailed': { zh: '线程栈采集失败', en: 'Stack capture failed' },
+  'consumer.stackCaptureRetry': {
+    zh: '请检查客户端连接后重试。',
+    en: 'Check the client connection and retry.',
+  },
+  'consumer.stackEmpty': { zh: '客户端未返回线程栈', en: 'The client returned no thread stack' },
+  'consumer.stackEmptyHint': {
+    zh: '该客户端可能不支持线程栈采集，或本次响应不包含线程栈。',
+    en: 'The client may not support stack capture, or this response contains no thread stack.',
+  },
   // ─── Navigation ───
   'nav.home': { zh: '首页', en: 'Home' },
   'nav.dashboard': { zh: '监控面板', en: 'Dashboard' },
@@ -124,6 +134,8 @@ const translations: Record<string, Record<Lang, string>> = {
   'dashboard.group': { zh: 'Group', en: 'Group' },
   'dashboard.trend': { zh: '趋势', en: 'Trend' },
   'dashboard.millionMessages': { zh: '约 {n}M 条消息', en: '~{n}M messages' },
+  'dashboard.thousandMessages': { zh: '约 {n}K 条消息', en: '~{n}K messages' },
+  'dashboard.exactMessages': { zh: '{n} 条消息', en: '{n} messages' },
   'dashboard.tpsTrend': { zh: 'TPS 趋势', en: 'TPS Trend' },
   'dashboard.tpsInLabel': { zh: 'TPS In', en: 'TPS In' },
   'dashboard.tpsOutLabel': { zh: 'TPS Out', en: 'TPS Out' },
@@ -200,6 +212,7 @@ const translations: Record<string, Record<Lang, string>> = {
   'cluster.proxy': { zh: 'Proxy 管理', en: 'Proxy' },
   'cluster.k8sName': { zh: 'K8s 集群名称', en: 'K8s Cluster' },
   'cluster.brokerClusterName': { zh: 'Broker 集群名称', en: 'Broker Cluster Name' },
+  'cluster.proxyClusterName': { zh: 'Proxy 集群名称', en: 'Proxy Cluster Name' },
   'cluster.brokerName': { zh: 'Broker 名称', en: 'Broker Name' },
   'cluster.diskUsage': { zh: '磁盘使用', en: 'Disk Usage' },
   'cluster.proxyAddr': { zh: 'Proxy 地址', en: 'Proxy Address' },
@@ -221,7 +234,7 @@ const translations: Record<string, Record<Lang, string>> = {
     en: 'Studio connects to this address directly from the server, so it must be reachable from the Studio server. Supported forms include an SLB/VIP, a headless Service DNS name (for example namesrv.mq.svc.cluster.local:9876), and a comma-separated NameServer list (for example ns1:9876,ns2:9876).',
   },
   'cluster.k8sNamespace': { zh: 'K8s Namespace', en: 'K8s Namespace' },
-  'cluster.k8sId': { zh: 'k8s ID', en: 'k8s ID' },
+  'cluster.k8sId': { zh: 'K8s ID', en: 'K8s ID' },
   'clients.partialScan': {
     zh: '客户端连接列表不完整：部分查询失败。',
     en: 'Client connections are incomplete: some queries failed.',
@@ -886,6 +899,10 @@ const translations: Record<string, Record<Lang, string>> = {
     zh: '选择 Topic 并点击「加载队列」，按队列浏览消息',
     en: 'Select a topic and click "Load Queues" to browse messages by queue',
   },
+  'queueBrowser.noReadableQueues': {
+    zh: '该 Topic 没有可读队列（只写权限，或读队列数为 0）',
+    en: 'This topic exposes no readable queues (a write-only permission, or zero read queues)',
+  },
   'queueBrowser.offsetRange': { zh: 'Offset 范围', en: 'Offset Range' },
   'queueBrowser.queueSummary': {
     zh: '共 {queues} 个队列，总消息量 {messages} 条',
@@ -1112,6 +1129,10 @@ const translations: Record<string, Record<Lang, string>> = {
   'alerts.neverTriggered': { zh: '从未触发', en: 'Never' },
   'alerts.runtime': { zh: '运行态', en: 'Runtime' },
   'alerts.notCollected': { zh: '未采集', en: 'Not collected' },
+  'alerts.runtimeLoadFailed': {
+    zh: '运行状态读取失败，无法判断该规则当前是否在采集',
+    en: 'The rule runtime state could not be read, so whether this rule is collecting is unknown',
+  },
   'alerts.firingCount': { zh: '触发 {count}', en: 'Firing {count}' },
   'alerts.pendingCount': { zh: '待定 {count}', en: 'Pending {count}' },
   'alerts.duplicate': { zh: '复制', en: 'Duplicate' },
@@ -1275,6 +1296,14 @@ const translations: Record<string, Record<Lang, string>> = {
   'deliveries.errNoEmailRecipients': {
     zh: '未配置邮件收件人',
     en: 'No configured email recipients',
+  },
+  'deliveries.errInvalidEmailRecipients': {
+    zh: '邮件收件人地址无效',
+    en: 'No valid email recipients',
+  },
+  'deliveries.errSmtpNotConfigured': {
+    zh: '未配置 SMTP 邮件服务器，请在设置中填写 SMTP 主机与端口',
+    en: 'SMTP is not configured; set the SMTP host and port in Settings',
   },
   'deliveries.errNoWebhook': {
     zh: '未配置 {channel} Webhook',
@@ -2442,6 +2471,36 @@ const translations: Record<string, Record<Lang, string>> = {
     zh: '确定要删除 Topic「{name}」吗？此操作不可撤销。',
     en: 'Are you sure to delete Topic "{name}"? This cannot be undone.',
   },
+  'topic.deleteConfirmTitle': { zh: '确认删除', en: 'Confirm Deletion' },
+  'topic.deleteSuccess': {
+    zh: 'Topic「{name}」已删除',
+    en: 'Topic "{name}" deleted',
+  },
+  'topic.deleteFailed': {
+    zh: '删除 Topic 失败，请稍后重试',
+    en: 'Failed to delete the topic. Please try again later.',
+  },
+  'topic.batchDeleteConfirmTitle': { zh: '确认批量删除', en: 'Confirm Batch Deletion' },
+  'topic.batchDeleteContent': {
+    zh: '确定要删除选中的 {count} 个 Topic 吗？此操作不可撤销。',
+    en: 'Delete the {count} selected topics? This cannot be undone.',
+  },
+  'topic.batchDeleteSuccess': {
+    zh: '已删除 {count} 个 Topic',
+    en: 'Deleted {count} topics',
+  },
+  'topic.batchDeletePartial': {
+    zh: '已删除 {deleted} 个 Topic，{failed} 个删除失败',
+    en: 'Deleted {deleted} topics, {failed} failed to delete',
+  },
+  'topic.batchDeleteFailCount': {
+    zh: '{count} 个 Topic 删除失败，请稍后重试',
+    en: '{count} topics failed to delete. Please try again later.',
+  },
+  'topic.batchDeleteFailed': {
+    zh: '批量删除 Topic 失败，请稍后重试',
+    en: 'Batch topic deletion failed. Please try again later.',
+  },
   'topic.allTypes': { zh: '全部类型', en: 'All Types' },
   'topic.normal': { zh: '普通', en: 'Normal' },
   'topic.fifo': { zh: '顺序', en: 'FIFO' },
@@ -2679,6 +2738,7 @@ const translations: Record<string, Record<Lang, string>> = {
   'theme.topicDelay': { zh: '延迟', en: 'Delay' },
   'theme.topicTransaction': { zh: '事务', en: 'Transaction' },
   'theme.topicLite': { zh: 'LiteTopic', en: 'LiteTopic' },
+  'theme.topicMixed': { zh: '混合', en: 'Mixed' },
   'theme.protocolRemoting': { zh: 'Remoting', en: 'Remoting' },
   'theme.protocolGrpc': { zh: 'gRPC', en: 'gRPC' },
 
@@ -2909,7 +2969,7 @@ const translations: Record<string, Record<Lang, string>> = {
   // ─── Certs ───
   'cert.pageTitle': { zh: 'K8s 证书配置', en: 'K8s Certificate Config' },
   'cert.clusterName': { zh: 'K8s 集群名称', en: 'K8s Cluster Name' },
-  'cert.k8sId': { zh: 'k8s ID', en: 'k8s ID' },
+  'cert.k8sId': { zh: 'K8s ID', en: 'K8s ID' },
   'cert.typeLabel': { zh: '类型', en: 'Type' },
   'cert.issuer': { zh: '签发者', en: 'Issuer' },
   'cert.expiryTime': { zh: '到期时间', en: 'Expiry Time' },
@@ -2931,7 +2991,7 @@ const translations: Record<string, Record<Lang, string>> = {
   'cert.delete': { zh: '删除', en: 'Delete' },
   'cert.cancel': { zh: '取消', en: 'Cancel' },
   'cert.all': { zh: '全部', en: 'All' },
-  'cert.searchPlaceholder': { zh: '搜索 k8s ID 或集群', en: 'Search k8s ID or cluster' },
+  'cert.searchPlaceholder': { zh: '搜索 K8s ID 或集群', en: 'Search K8s ID or cluster' },
   'cert.editCert': { zh: '编辑证书 — {name}', en: 'Edit Certificate — {name}' },
   'cert.certUpdated': { zh: '证书「{name}」已更新', en: 'Certificate "{name}" updated' },
   'cert.namespace': { zh: '命名空间', en: 'Namespace' },
@@ -2948,7 +3008,7 @@ const translations: Record<string, Record<Lang, string>> = {
     en: 'These operations do not connect to the Kubernetes cluster or modify certificate resources in it. Manage the real certificates on the cluster side.',
   },
   'cert.requestFailed': { zh: '请求失败，请稍后重试', en: 'Request failed, please retry later' },
-  'cert.k8sIdRequired': { zh: '请输入 k8s ID', en: 'Please enter the k8s ID' },
+  'cert.k8sIdRequired': { zh: '请输入 K8s ID', en: 'Please enter the K8s ID' },
   'cert.k8sIdPlaceholder': { zh: '例如：kubernetes-daily', en: 'e.g. kubernetes-daily' },
   'cert.clusterNameRequired': { zh: '请输入集群名称', en: 'Please enter the cluster name' },
   'cert.clusterNamePlaceholder': {
@@ -3151,6 +3211,26 @@ const translations: Record<string, Record<Lang, string>> = {
       'messages; range 1-43200 (30 days). Adjust it later from the LiteTopic page, where Extend TTL ' +
       'takes milliseconds (60000 ms = 1 minute)',
   },
+  'topic.liteDeleteWarning': {
+    zh: '「{name}」是 Lite 父主题，删除会在 Broker 上级联删除它的全部子 Lite 会话。',
+    en:
+      '"{name}" is a Lite parent topic; deleting it cascades to all of its child Lite ' +
+      'sessions on the broker.',
+  },
+  'topic.liteDeleteCounts': {
+    zh: '子 Lite 会话 {topicCount} 个，绑定消费组 {consumerCount} 个。',
+    en: '{topicCount} child Lite sessions, {consumerCount} bound consumer groups.',
+  },
+  'topic.liteDeleteGroupNote': {
+    zh: '绑定消费组不会被删除。',
+    en: 'Bound consumer groups are not deleted.',
+  },
+  'topic.liteDeleteBatchWarning': {
+    zh: '选中项包含 {count} 个 Lite 父主题，删除会在 Broker 上级联删除它们的全部子 Lite 会话。',
+    en:
+      'The selection includes {count} Lite parent topics; deleting them cascades to all of ' +
+      'their child Lite sessions on the broker.',
+  },
   'topic.remarkPlaceholder': {
     zh: '可选，描述 Topic 用途',
     en: 'Optional, describe the topic purpose',
@@ -3171,6 +3251,7 @@ const translations: Record<string, Record<Lang, string>> = {
   'topic.propName': { zh: '属性名', en: 'Property Name' },
   'topic.propValue': { zh: '属性值', en: 'Property Value' },
   'topic.addProp': { zh: '添加属性', en: 'Add Property' },
+  'topic.removeProp': { zh: '删除第 {index} 个属性', en: 'Remove property {index}' },
   'topic.confirmBatchDelete': { zh: '确认批量删除', en: 'Confirm Batch Delete' },
   'topic.batchDeleteConfirm': {
     zh: '确定要删除选中的 {count} 个 Topic 吗？此操作不可撤销。',
@@ -4088,6 +4169,16 @@ const translations: Record<string, Record<Lang, string>> = {
   'liteTopic.instanceRequired': {
     zh: '请选择 Topic 所属的实例',
     en: 'Select the instance that owns the topic',
+  },
+  'liteTopic.deleteParent': { zh: '删除', en: 'Delete' },
+  'liteTopic.deleteModalTitle': { zh: '删除 Lite 父主题', en: 'Delete Lite Parent' },
+  'liteTopic.deleteSuccess': {
+    zh: 'Lite 父主题「{name}」已删除',
+    en: 'Lite parent "{name}" deleted',
+  },
+  'liteTopic.deleteFailed': {
+    zh: '删除 Lite 父主题失败，请稍后重试',
+    en: 'Failed to delete the Lite parent topic',
   },
   'liteTopic.sessionStatus': { zh: '会话状态', en: 'Session Status' },
   'liteTopic.creationCount': { zh: '创建数量', en: 'Creation Count' },

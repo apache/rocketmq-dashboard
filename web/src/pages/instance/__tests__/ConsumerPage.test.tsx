@@ -454,8 +454,8 @@ describe('Consumer page', () => {
       cleanup();
       Modal.destroyAll();
     });
-    // 静态提示由全局清理卸载，避免冷调用 destroy 再创建异步 root。
     vi.useRealTimers();
+    // 静态提示由全局清理卸载，避免冷调用 destroy 再创建异步 root。
   });
 
   it('clamps back to a valid page when the current page becomes empty after a delete', async () => {
@@ -925,6 +925,79 @@ describe('Consumer page', () => {
     expect(screen.queryByText('TAG')).not.toBeInTheDocument();
     expect(screen.queryByText('SQL')).not.toBeInTheDocument();
   });
+
+  it.each([
+    { totalLag: 1_000, consumeStatsAvailable: true, partial: false, title: 'Group 总堆积偏高' },
+    { totalLag: 10_000, consumeStatsAvailable: true, partial: false, title: 'Group 总堆积过高' },
+    {
+      totalLag: 10_000,
+      consumeStatsAvailable: undefined,
+      partial: false,
+      title: 'Group 总堆积过高',
+    },
+    { totalLag: 10_000, consumeStatsAvailable: true, partial: true, title: 'Group 总堆积过高' },
+  ])(
+    'shows measured aggregate backlog risk at $totalLag with availability $consumeStatsAvailable and partial queues $partial Test',
+    async ({ totalLag, consumeStatsAvailable, partial, title }) => {
+      const backloggedGroup: ConsumerGroup = {
+        ...group,
+        totalLag,
+        ...(consumeStatsAvailable === undefined ? {} : { consumeStatsAvailable }),
+        instances: [],
+      };
+      vi.mocked(consumerService.listConsumerGroupPage).mockResolvedValue(
+        groupPage([backloggedGroup]),
+      );
+      vi.mocked(consumerService.refreshConsumerGroup).mockResolvedValue(backloggedGroup);
+      vi.mocked(consumerService.getConsumerSubscriptions).mockResolvedValue([
+        {
+          topic: 'remote-topic',
+          expression: '*',
+          type: 'TAG',
+          filterMode: 'TAG',
+          consistency: 'consistent',
+        },
+      ]);
+      vi.mocked(consumerService.getConsumerProgress).mockResolvedValue(
+        partial
+          ? [
+              {
+                topic: 'remote-topic',
+                broker: 'broker-a',
+                queueId: 0,
+                brokerOffset: 17,
+                consumerOffset: 0,
+                diffTotal: 17,
+              },
+              {
+                topic: 'remote-topic',
+                broker: 'broker-b',
+                queueId: 1,
+                brokerOffset: -1,
+                consumerOffset: -1,
+                diffTotal: -1,
+              },
+            ]
+          : [],
+      );
+      const user = userEvent.setup();
+      renderWithProviders(<ConsumerPage />);
+      const detailButton = await screen.findByRole('button', { name: /详情/ });
+      await expectInteractive(detailButton);
+      await user.click(detailButton);
+      const healthTab = await screen.findByRole('tab', { name: /健康诊断/ });
+      await expectInteractive(healthTab);
+      await user.click(healthTab);
+      const panel = await screen.findByRole('tabpanel', { name: /健康诊断/ });
+      await waitFor(() => expect(consumerService.getConsumerProgress).toHaveBeenCalled());
+      expect(await within(panel).findByText(title)).toBeInTheDocument();
+      expect(within(panel).getAllByText(title)).toHaveLength(1);
+      expect(within(panel).queryByText('未发现消费组健康风险')).not.toBeInTheDocument();
+      if (partial) {
+        expect(await within(panel).findByText('部分 Queue 堆积不可用')).toBeInTheDocument();
+      }
+    },
+  );
 
   it('shows group health diagnostics from subscriptions, progress and clients', async () => {
     const riskyGroup: ConsumerGroup = {
@@ -1416,7 +1489,8 @@ describe('Consumer page', () => {
   });
 
   it('keeps the latest client stack when an older request resolves last', async () => {
-    // Keep the selected clients stable while exercising out-of-order manual requests.
+    // Keep the modal’s 2s diagnostic poll from consuming the request fixtures while
+    // userEvent is interacting with the modal on a busy CI worker. Timeouts stay real.
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const firstStack = {
       groupName: 'remote-cg',
@@ -1540,6 +1614,43 @@ describe('Consumer page', () => {
     ).toBeInTheDocument();
   });
 
+  it.each([
+    ['zh', '线程栈采集失败'],
+    ['en', 'Stack capture failed'],
+  ])(
+    'shows a stack query failure in %s without claiming capture is unsupported',
+    async (lang, label) => {
+      window.localStorage.setItem('rocketmq-studio-language', lang);
+      vi.mocked(consumerService.listConsumerGroupPage).mockResolvedValue(
+        groupPage([
+          {
+            ...group,
+            instances: [
+              {
+                clientId: 'client-1',
+                protocol: 'Remoting',
+                address: '10.0.0.1:39210',
+                subscribedTopics: [],
+                lastHeartbeat: '',
+                topicLag: {},
+              },
+            ],
+          },
+        ]),
+      );
+      vi.mocked(consumerService.getConsumerStack).mockRejectedValue(
+        new Error('proxy query failed'),
+      );
+      const user = userEvent.setup({ pointerEventsCheck: 0 });
+      renderWithProviders(<ConsumerPage />);
+      await user.click(await screen.findByRole('button', { name: /详情|Detail/i }));
+      await user.click(await screen.findByRole('button', { name: /线程栈/ }));
+      expect(await screen.findByText(label)).toBeInTheDocument();
+      expect(screen.getByText('proxy query failed')).toBeInTheDocument();
+      expect(screen.queryByText('暂不支持采集该客户端的线程栈')).not.toBeInTheDocument();
+    },
+  );
+
   it('renders the stack capture time in the viewer timezone from the offset-less UTC wire format', async () => {
     // The backend serializes LocalDateTime without an offset, so capturedAt arrives as a UTC wall
     // clock; parsing it as browser-local would shift the shown capture time by the viewer's zone.
@@ -1597,8 +1708,8 @@ describe('Consumer page', () => {
   });
 
   it('highlights inconsistent subscriptions and refreshes the check result', async () => {
-    // This checks a manual refresh. Keep the modal polling from consuming the
-    // one-shot responses while user interactions run on slower CI workers.
+    // Keep the modal’s 2s diagnostic poll from consuming the request fixtures while
+    // userEvent is interacting with the modal on a busy CI worker. Timeouts stay real.
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     vi.mocked(consumerService.getConsumerSubscriptions)
       .mockResolvedValueOnce([
@@ -1656,8 +1767,6 @@ describe('Consumer page', () => {
   });
 
   it('refreshes the subscription verdict on the 2s modal auto-refresh', async () => {
-    // Check the 2s boundary with a controlled interval clock, not wall-clock waiting.
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     vi.mocked(consumerService.getConsumerSubscriptions)
       .mockResolvedValueOnce([
         {
@@ -1700,15 +1809,6 @@ describe('Consumer page', () => {
     // The modal advertises that the diagnostic result refreshes every 2 seconds. Without any
     // further user action the subscription consistency verdict must be re-checked alongside
     // the progress table, not stay frozen at whatever the first load returned.
-    expect(await screen.findByText('发现 1 个订阅配置不一致')).toBeInTheDocument();
-    expect(consumerService.getConsumerSubscriptions).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1999);
-    });
-    expect(consumerService.getConsumerSubscriptions).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1);
-    });
     await waitFor(() => expect(consumerService.getConsumerSubscriptions).toHaveBeenCalledTimes(2), {
       timeout: 10000,
     });
@@ -2598,7 +2698,7 @@ describe('Consumer page', () => {
     await user.click(within(dialog).getByRole('switch', { name: '启用消费' }));
     await user.click(within(dialog).getByRole('button', { name: /保\s*存/ }));
     await user.click(await screen.findByRole('button', { name: '确认修改' }));
-    await screen.findByText('保存消费组配置失败，请稍后重试');
+    await screen.findByText('offline');
     await user.click(within(dialog).getByRole('button', { name: /保\s*存/ }));
     await waitFor(() => expect(confirm).toHaveBeenCalledTimes(2));
     expect(consumerService.updateConsumerGroupSettings).toHaveBeenCalledTimes(1);

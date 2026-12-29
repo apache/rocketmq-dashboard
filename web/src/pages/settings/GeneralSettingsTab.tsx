@@ -152,6 +152,12 @@ export const GeneralSettingsTab = () => {
       await saveGeneralSettings(buildPayload({ ...base, ...patch }));
       const statePatch = { ...patch };
       delete statePatch.clearDingtalkSigningSecret;
+      // The save endpoint echoes nothing back and the fresh read predates the write, so a
+      // secret stored by this request has to mark itself configured here. The clear path
+      // already carries `dingtalkSigningSecretConfigured: false` in its own patch.
+      if (patch.dingtalkSigningSecret?.trim()) {
+        statePatch.dingtalkSigningSecretConfigured = true;
+      }
       setSettings({ ...base, ...statePatch });
       return true;
     } catch {
@@ -212,6 +218,15 @@ export const GeneralSettingsTab = () => {
     setSavingNotification(true);
     try {
       if (await mergeAndSave(values)) {
+        if ((values.dingtalkSigningSecret ?? '').trim()) {
+          // The server stores the secret and never echoes it, so the form's own state falls out of
+          // date: reveal the clear action for it (mergeAndSave reconciles from a read taken before
+          // the write) and empty the field so the next save does not resubmit the same secret.
+          setSettings((current) =>
+            current ? { ...current, dingtalkSigningSecretConfigured: true } : current,
+          );
+          notifyForm.setFieldValue('dingtalkSigningSecret', '');
+        }
         message.success(t('settings.saveSuccess'));
       }
     } finally {

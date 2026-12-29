@@ -259,6 +259,23 @@ describe('AlertsPage', () => {
     expect(screen.queryByText('UNAVAILABLE 0null')).not.toBeInTheDocument();
   });
 
+  it('reports a failed instance load in the rule dialog and retries it', async () => {
+    vi.mocked(listInstances).mockRejectedValueOnce(new Error('instance discovery failed'));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole('button', { name: '新建规则' }));
+
+    expect(await screen.findByText('RocketMQ 实例加载失败，请稍后重试')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '重试' }));
+
+    await waitFor(() => expect(listInstances).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.queryByText('RocketMQ 实例加载失败，请稍后重试')).not.toBeInTheDocument(),
+    );
+  });
+
   it('renders rule configuration labels in English', async () => {
     localStorage.setItem(LANGUAGE_STORAGE_KEY, 'en');
     const user = userEvent.setup();
@@ -1233,6 +1250,45 @@ describe('AlertsPage', () => {
     expect(screen.queryByText('导入失败，请选择当前页面导出的规则文件')).not.toBeInTheDocument();
   });
 
+  it('maps the legacy duration of an imported rule document to its canonical value', async () => {
+    vi.mocked(importAlertRulesTransfer).mockResolvedValue([]);
+    const user = userEvent.setup();
+    const { container } = renderPage();
+    await screen.findByText('Broker disk usage');
+    const input = container.querySelector<HTMLInputElement>('input[type="file"]');
+    if (!input) throw new Error('Alert rule import input not found');
+    const file = new File(
+      [
+        JSON.stringify({
+          version: 1,
+          domain: 'CLUSTER',
+          rules: [
+            {
+              name: 'Legacy lag',
+              metric: 'broker.disk.usage',
+              operator: '>',
+              threshold: 85,
+              duration: '5分钟',
+              channels: ['dingtalk'],
+              enabled: true,
+            },
+          ],
+        }),
+      ],
+      'cluster-alert-rules.json',
+      { type: 'application/json' },
+    );
+
+    await user.upload(input, file);
+
+    // A document written before the canonical options existed - the console maps those labels when
+    // it opens such a rule for editing, and a rule exported from a store that still holds one keeps
+    // the label in the file. The server re-validates the whole document, so an upload that kept the
+    // label is rejected as a 400 and nothing at all is imported.
+    await waitFor(() => expect(importAlertRulesTransfer).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(importAlertRulesTransfer).mock.calls[0][0].rules[0].duration).toBe('5m');
+  });
+
   it('disables other alert rule mutations while a bulk action is running', async () => {
     let resolveToggle:
       | ((result: {
@@ -1447,5 +1503,18 @@ describe('AlertsPage', () => {
         expect.objectContaining({ page: 1 }),
       ),
     );
+  });
+
+  it('does not present a failed runtime read as a rule that was never collected', async () => {
+    vi.mocked(listAlertRuleRuntime).mockRejectedValue(new Error('runtime read failed'));
+    renderPage();
+
+    await screen.findByText('Broker disk usage');
+    // The read failed, so the column knows nothing about this rule - but "未采集" asserts the
+    // opposite, that collection is off.
+    expect(screen.queryByText('未采集')).not.toBeInTheDocument();
+    expect(
+      screen.getAllByLabelText('运行状态读取失败，无法判断该规则当前是否在采集').length,
+    ).toBeGreaterThan(0);
   });
 });

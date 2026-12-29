@@ -355,6 +355,72 @@ describe('AiPage', () => {
     expect(screen.getByTestId('ai-send-stop-button')).toHaveAttribute('data-state', 'send');
   });
 
+  it('doesNotCountPersistedCopiesOfVisibleLiveMessagesAsUnreadTest', async () => {
+    const existing = [
+      { ...item(1, { type: 'user', text: 'earlier question' }, 40), turn: 1 },
+      { ...item(2, { type: 'text', text: 'earlier answer' }, 40), turn: 1 },
+      { ...item(3, { type: 'run_status', status: 'COMPLETED' }, 40), turn: 1 },
+    ];
+    vi.mocked(getConversationTimeline).mockResolvedValue(timelinePage(existing));
+    let finishRun!: () => void;
+    const active = new Promise<void>((resolve) => {
+      finishRun = resolve;
+    });
+    vi.mocked(openRunStream).mockImplementation(async (_cid, _request, handlers) => {
+      handlers.onEvent({
+        type: 'run_started',
+        runId: 41,
+        conversationId: 7,
+        title: 'current question',
+        turn: 2,
+      });
+      handlers.onEvent({ type: 'text_delta', content: 'current answer' });
+      await active;
+      handlers.onEvent({ type: 'run_finished', runId: 41, status: 'COMPLETED', durationMs: 12 });
+    });
+    renderRouted('/ai/c/7');
+    expect(await screen.findByText('earlier answer')).toBeInTheDocument();
+    const input = await typeAndWaitForReady('current question');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(await screen.findByText('current answer')).toBeInTheDocument();
+    expect(screen.getByText('current question')).toBeInTheDocument();
+
+    // Read earlier history after both live messages have already been seen.
+    const scroller = screen.getByTestId('ai-thread-scroll');
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 200 },
+      scrollTop: { configurable: true, writable: true, value: 200 },
+    });
+    fireEvent.scroll(scroller);
+    expect(screen.getByTestId('ai-thread-jump-to-latest')).toBeInTheDocument();
+    expect(screen.queryByTestId('ai-thread-unread')).not.toBeInTheDocument();
+
+    let finishHistory!: (page: AiTimelineVO) => void;
+    vi.mocked(getConversationTimeline).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishHistory = resolve;
+      }),
+    );
+    await act(async () => finishRun());
+    await waitFor(() => expect(getConversationTimeline).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId('ai-thread-unread')).not.toBeInTheDocument();
+    await act(async () =>
+      finishHistory(
+        timelinePage([
+          ...existing,
+          { ...item(4, { type: 'user', text: 'current question' }), turn: 2 },
+          { ...item(5, { type: 'text', text: 'current answer' }), turn: 2 },
+          { ...item(6, { type: 'run_status', status: 'COMPLETED' }), turn: 2 },
+        ]),
+      ),
+    );
+    await waitFor(() => expect(screen.getAllByText('current answer')).toHaveLength(1));
+    expect(screen.getAllByText('current question')).toHaveLength(1);
+    expect(screen.getByTestId('ai-send-stop-button')).toHaveAttribute('data-state', 'send');
+    expect(screen.queryByTestId('ai-thread-unread')).not.toBeInTheDocument();
+  });
+
   it('attachesToTheStillRunningRunAfterNavigatingAwayAndBackTest', async () => {
     const user = userEvent.setup();
     vi.mocked(openRunStream).mockImplementation(
@@ -515,11 +581,15 @@ describe('AiPage', () => {
       ready: true,
     });
     let resolveModels!: (models: Awaited<ReturnType<typeof getLlmModels>>) => void;
-    vi.mocked(getLlmModels).mockReturnValue(
-      new Promise((resolve) => {
-        resolveModels = resolve;
-      }),
-    );
+    // Home fetches its catalog too: answer the first call so the home list renders,
+    // then hold the AI page's call open until the handoff model must survive it.
+    vi.mocked(getLlmModels)
+      .mockResolvedValueOnce({ status: 0, source: 'provider', data: [{ id: 'qwen4-max' }] })
+      .mockReturnValue(
+        new Promise((resolve) => {
+          resolveModels = resolve;
+        }),
+      );
     vi.mocked(openRunStream).mockResolvedValue(undefined);
     useEngineStore.setState({ engine: 'http' });
     const user = userEvent.setup();
@@ -538,7 +608,7 @@ describe('AiPage', () => {
       </App>,
     );
 
-    await screen.findByText('qwen3.8-max');
+    await screen.findByText('qwen4-max');
     const homeSelector = screen.getByRole('combobox', { name: '模型名称' });
     await user.click(homeSelector);
     // Home appends the configured model after its fixed list; use the real
@@ -843,6 +913,27 @@ describe('AiPage', () => {
     // Nothing ready → no send; the composer says so instead of pretending.
     expect(screen.getByTestId('ai-send-stop-button')).toBeDisabled();
   });
+
+  it.each([new Error('runtime unavailable'), {}])(
+    'offers recovery for a failed LLM runtime load: %s',
+    async (failure) => {
+      vi.mocked(getLlmConfig).mockRejectedValueOnce(failure);
+      renderPage();
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent('AI 配置加载失败');
+      // The runtime never loaded, so nothing can be sent. The failure used to be a transient toast
+      // only, which left the composer looking like a page whose provider was never configured —
+      // a dead send button with nothing on the page to act on.
+      expect(screen.getByTestId('ai-send-stop-button')).toBeDisabled();
+
+      await userEvent.setup().click(within(alert).getByRole('button', { name: /重\s*试/ }));
+
+      await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+      expect(getLlmConfig).toHaveBeenCalledTimes(2);
+      expect(getLlmModels).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('appliesABuiltinPromptTemplateWithItsModeAndEnhancementSettingTest', async () => {
     vi.mocked(openRunStream).mockResolvedValue(undefined);

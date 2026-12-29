@@ -14,16 +14,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# 回归环境体检：studio 可达且能登录、docker 开源集群、k8s 开源集群（有证书才查）、e2e 依赖。
-# 只读不改；缺失项只报告，修复动作见 SKILL.md。
+# Regression environment check: Studio reachable and login works, docker open-source
+# cluster, Kubernetes cluster (only when kubectl is configured), e2e dependencies.
+# Read-only; missing items are only reported, see SKILL.md for how to fix them.
 set -uo pipefail
 
 : "${SSH_TARGET:?need: export SSH_TARGET=<user>@<host> before running}"
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=8 $SSH_TARGET"
 : "${STUDIO_URL:?need: export STUDIO_URL=http://<host>:6789 before running}"
-K8S_NS="${K8S_NS:-rocketmq1}"
+K8S_NS="${K8S_NS:-rocketmq}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-E2E_DIR="${E2E_DIR:-$SCRIPT_DIR/../../../../../../project/rocketmq-studio-docs/e2e-tests}"
+E2E_DIR="${E2E_DIR:-$SCRIPT_DIR/../../../../e2e-tests}"
 
 echo "== studio =="
 echo "web HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$STUDIO_URL/" 2>/dev/null || echo 000)"
@@ -32,23 +33,23 @@ if [[ -n "${STUDIO_USERNAME:-}" && -n "${STUDIO_PASSWORD:-}" ]]; then
     -d "{\"username\":\"$STUDIO_USERNAME\",\"password\":\"$STUDIO_PASSWORD\"}" \
     | head -c 120 | sed 's/^/login: /' ; echo
 else
-  echo "login: 未配 STUDIO_USERNAME/STUDIO_PASSWORD（从 e2e-tests/.env export 后再跑）"
+  echo "login: STUDIO_USERNAME/STUDIO_PASSWORD not set (export them from e2e-tests/.env first)"
 fi
 
-echo "== docker 开源集群（deploy-rocketmq 模式 B/C）=="
-$SSH 'docker ps --format "{{.Names}}\t{{.Status}}" | grep "^rmq-" || echo "(无 rmq-* 容器：按 deploy-rocketmq 模式 C 起集群)"' 2>/dev/null
+echo "== docker open-source cluster (deploy-rocketmq mode B/C) =="
+$SSH 'docker ps --format "{{.Names}}\t{{.Status}}" | grep "^rmq-" || echo "(no rmq-* containers: start a cluster with deploy-rocketmq mode C)"' 2>/dev/null
 
-echo "== k8s 开源集群（本地有证书才查）=="
+echo "== kubernetes cluster (only checked when kubectl is configured) =="
 if command -v kubectl >/dev/null 2>&1 && kubectl config current-context >/dev/null 2>&1; then
   echo "context: $(kubectl config current-context)"
   kubectl -n "$K8S_NS" get pods 2>/dev/null \
-    || echo "(namespace $K8S_NS 不存在：跑 studio-docs/deploy/rocketmq-k8s/deploy-rocketmq-k8s.sh 拉起)"
+    || echo "(namespace $K8S_NS not found: deploy a RocketMQ cluster with the community Helm chart, or skip)"
 else
-  echo "无 kubectl 或无可用 context：跳过 k8s 集群，本轮回归只覆盖 docker 集群"
+  echo "no kubectl or no usable context: skipping the kubernetes cluster, this round covers the docker cluster only"
 fi
 
-echo "== e2e 依赖 =="
+echo "== e2e dependencies =="
 echo "e2e dir: $E2E_DIR"
-[[ -f "$E2E_DIR/.env" ]] && echo ".env: 存在" || echo ".env: 缺失（cp env.example .env 并填值）"
+[[ -f "$E2E_DIR/.env" ]] && echo ".env: present" || echo ".env: missing (cp env.example .env and fill in values)"
 python3 -c 'import pytest, requests, dotenv; print("python deps: ok")' 2>/dev/null \
-  || echo "python deps: 缺（pip install -r requirements.txt）"
+  || echo "python deps: missing (pip install -r requirements.txt)"

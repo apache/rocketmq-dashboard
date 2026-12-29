@@ -61,6 +61,8 @@ describe('LlmSettingsPage', () => {
     // picker). The fallback is what the settings dialog shows when that endpoint fails or the
     // provider is re-selected, so a shorter list hides models the gateway serves.
     expect(fallbackModelOptions('tongyi').map((option) => option.value)).toEqual([
+      'qwen4-max',
+      'qwen4-plus',
       'qwen3.8-max',
       'qwen3.7-max',
       'qwen3.7-plus',

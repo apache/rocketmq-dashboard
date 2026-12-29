@@ -34,6 +34,7 @@ import {
   Space,
   Tag,
 } from 'antd';
+import InfoBanner from '../../components/InfoBanner';
 import { useLang } from '../../i18n/LangContext';
 import {
   getLlmConfig,
@@ -384,11 +385,7 @@ export const AiAssistantTab = () => {
           >
             <Row gutter={16}>
               <Col span={12}>
-                <Form.Item
-                  label={t('settings.aiEngine')}
-                  name="engine"
-                  extra={t('settings.aiEngineHelp')}
-                >
+                <Form.Item label={t('settings.aiEngine')} name="engine">
                   <Select options={engineOptions(t)} />
                 </Form.Item>
               </Col>
@@ -402,6 +399,7 @@ export const AiAssistantTab = () => {
                 </Form.Item>
               </Col>
             </Row>
+            <InfoBanner description={t('settings.aiEngineHelp')} />
             <Form.Item
               label={t('settings.model')}
               name="model"

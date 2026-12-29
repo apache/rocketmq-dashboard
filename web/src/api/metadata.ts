@@ -116,6 +116,8 @@ export interface ConsumerGroup {
   /** Confirmed online clients; -1 means the connection inventory is unavailable. */
   onlineInstances: number;
   totalLag: number;
+  /** Explicit false means the aggregate consumption statistics are unavailable. */
+  consumeStatsAvailable?: boolean;
   subscribedTopics: string[];
   subscriptionDataType: string;
   deliveryOrderType?: string;
@@ -225,6 +227,15 @@ export interface ImportConsumerGroupsResult {
 }
 
 // ─── Topic API ──────────────────────────────────────────────────
+export interface TopicFeatures {
+  mixedTypeEnabled: boolean;
+}
+
+export async function getTopicFeatures() {
+  const res = await client.get<{ data: TopicFeatures }>('/topics/features');
+  return res.data.data;
+}
+
 export async function listTopics(params?: TopicQuery) {
   const res = await client.get<{ data: Topic[] }>('/topics', { params });
   return res.data.data;

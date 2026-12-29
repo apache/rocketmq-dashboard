@@ -622,6 +622,47 @@ class MetadataServiceTest {
         verifyNoInteractions(operationAuditService);
     }
 
+    @Test
+    void createTopicShouldRejectARemarkTheRegistrationColumnCannotStoreTest() {
+        TopicVO input = new TopicVO();
+        input.setName("orders");
+        input.setWriteQueues(8);
+        input.setReadQueues(8);
+        input.setRemark("r".repeat(256));
+
+        assertThatThrownBy(() -> metadataService.createTopic("instance-a", input))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("must not exceed 255 characters");
+
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void createTopicShouldAcceptARemarkAtTheRegistrationColumnWidthTest() {
+        TopicVO input = new TopicVO();
+        input.setName("orders");
+        input.setWriteQueues(8);
+        input.setReadQueues(8);
+        input.setRemark("r".repeat(255));
+        when(apacheProvider.createTopic(eq("instance-a"), any(TopicVO.class))).thenReturn(input);
+
+        assertThat(metadataService.createTopic("instance-a", input).getRemark()).hasSize(255);
+        verify(apacheProvider).createTopic("instance-a", input);
+    }
+
+    @Test
+    void createConsumerGroupShouldRejectANameTheRegistrationColumnCannotStoreTest() {
+        ConsumerGroupVO group = new ConsumerGroupVO();
+        group.setName("g".repeat(256));
+        group.setInstanceId("instance-a");
+
+        assertThatThrownBy(() -> metadataService.createConsumerGroup(group))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("must not exceed 255 characters");
+
+        verifyNoInteractions(apacheProvider);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void createTopicShouldRejectSystemTopicNamesTest(boolean explicitInstance) {
@@ -815,7 +856,7 @@ class MetadataServiceTest {
         TopicVO hidden = topic("users-topic", "=formula", TopicType.NORMAL);
         when(apacheProvider.listTopics("instance-a", "NORMAL", "orders")).thenReturn(List.of(low, hidden, high));
 
-        String csv = metadataService.exportTopics("instance-a", " NORMAL ", " orders ",
+        String csv = metadataService.exportTopics("instance-a", null, " NORMAL ", " orders ",
                 List.of("orders-high", "orders-low"));
 
         assertThat(csv).contains("\"Name\",\"Namespace\",\"Type\"");
@@ -823,6 +864,22 @@ class MetadataServiceTest {
         assertThat(csv).contains("\"orders-low\",\"'\t=orders\",\"NORMAL\"");
         assertThat(csv).doesNotContain("users-topic");
         assertThat(csv.indexOf("\"orders-high\"")).isLessThan(csv.indexOf("\"orders-low\""));
+        verify(apacheProvider).listTopics("instance-a", "NORMAL", "orders");
+    }
+
+    @Test
+    void exportTopicsShouldApplyInstanceClusterFilter() {
+        TopicVO clusterATopic = topic("orders-a", "cluster-a", TopicType.NORMAL);
+        TopicVO clusterBTopic = topic("orders-b", "cluster-b", TopicType.NORMAL);
+        clusterATopic.setClusterId("cluster-a");
+        clusterBTopic.setClusterId("cluster-b");
+        when(apacheProvider.listTopics("instance-a", "NORMAL", "orders"))
+                .thenReturn(List.of(clusterATopic, clusterBTopic));
+
+        String csv = metadataService.exportTopics("instance-a", "cluster-a", "NORMAL", "orders", List.of());
+
+        assertThat(csv).contains("\"orders-a\"");
+        assertThat(csv).doesNotContain("orders-b");
         verify(apacheProvider).listTopics("instance-a", "NORMAL", "orders");
     }
 
@@ -1256,6 +1313,37 @@ class MetadataServiceTest {
         assertThat(metadataService.refreshConsumerGroup("instance-a", "cg-gone")).isNull();
     }
 
+    @Test
+    void consumerGroupConfigurationsShouldExactMatchTrimmedNameWithinProviderSearchResults() {
+        ConsumerGroupVO similar = new ConsumerGroupVO();
+        similar.setName("cg-order-archive");
+        ConsumerGroupVO group = new ConsumerGroupVO();
+        group.setName("cg-order");
+        when(apacheProvider.listConsumerGroups("instance-a", "cg-order"))
+                .thenReturn(List.of(similar, group));
+
+        List<ConsumerGroupVO> result = metadataService.consumerGroupConfigurations("instance-a", "  cg-order  ");
+
+        assertThat(result).containsExactly(group);
+        verify(apacheProvider).listConsumerGroups("instance-a", "cg-order");
+    }
+
+    @Test
+    void consumerGroupConfigurationsShouldRejectBlankNameBeforeProviderResolution() {
+        assertCode(() -> metadataService.consumerGroupConfigurations("instance-a", "   "), 400);
+
+        verifyNoInteractions(apacheProvider);
+    }
+
+    @Test
+    void consumerGroupConfigurationsShouldReportNotFoundWhenGroupMissing() {
+        when(apacheProvider.listConsumerGroups("instance-a", "cg-gone")).thenReturn(List.of());
+
+        assertThatThrownBy(() -> metadataService.consumerGroupConfigurations("instance-a", " cg-gone "))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("Consumer group not found: cg-gone");
+    }
+
 
     @Test
     void resetOffsetShouldRejectBlankTopicBeforeProviderResolution() {
@@ -1277,7 +1365,7 @@ class MetadataServiceTest {
         when(apacheProvider.listConsumerGroups("instance-a", "orders"))
                 .thenReturn(List.of(stale, unknownLag, lowLag, highLag));
 
-        String csv = metadataService.exportConsumerGroups("instance-a", " orders ", "Pop",
+        String csv = metadataService.exportConsumerGroups("instance-a", null, " orders ", "Pop",
                 List.of("orders-low", "orders-high", "orders-unknown"));
 
         assertThat(csv).contains("\"Name\",\"Namespace\",\"Cluster ID\"");
@@ -1300,7 +1388,7 @@ class MetadataServiceTest {
         when(apacheProvider.listConsumerGroups("instance-a", null))
                 .thenReturn(List.of(unavailable, confirmedOffline));
 
-        String csv = metadataService.exportConsumerGroups("instance-a", null, null, List.of());
+        String csv = metadataService.exportConsumerGroups("instance-a", null, null, null, List.of());
 
         // The -1 sentinel must not reach the export, while a confirmed zero still exports as 0.
         assertThat(csv).contains("\"orders-unavailable\",\"orders\",\"cluster-a\",\"Pop\",\"CLUSTERING\",\"unknown\"");
@@ -1312,9 +1400,24 @@ class MetadataServiceTest {
         ConsumerGroupVO group = consumerGroup("orders-cg", "=formula", 10, SubscriptionMode.Push);
         when(apacheProvider.listConsumerGroups("instance-a", null)).thenReturn(List.of(group));
 
-        String csv = metadataService.exportConsumerGroups("instance-a", null, null, List.of());
+        String csv = metadataService.exportConsumerGroups("instance-a", null, null, null, List.of());
 
         assertThat(csv).contains("\"'=formula\"");
+    }
+
+    @Test
+    void exportConsumerGroupsShouldApplyInstanceClusterFilter() {
+        ConsumerGroupVO clusterAGroup = consumerGroup("group-a", "orders", 0, SubscriptionMode.Push);
+        clusterAGroup.setClusterId("cluster-a");
+        ConsumerGroupVO clusterBGroup = consumerGroup("group-b", "orders", 0, SubscriptionMode.Push);
+        clusterBGroup.setClusterId("cluster-b");
+        when(apacheProvider.listConsumerGroups("instance-a", null))
+                .thenReturn(List.of(clusterAGroup, clusterBGroup));
+
+        String csv = metadataService.exportConsumerGroups("instance-a", "cluster-a", null, null, List.of());
+
+        assertThat(csv).contains("\"group-a\"").doesNotContain("\"group-b\"");
+        verify(apacheProvider).listConsumerGroups("instance-a", null);
     }
 
     @Test

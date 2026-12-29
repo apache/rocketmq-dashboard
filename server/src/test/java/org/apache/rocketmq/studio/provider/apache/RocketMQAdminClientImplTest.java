@@ -882,6 +882,31 @@ class RocketMQAdminClientImplTest {
     }
 
     @Test
+    void createTopicShouldAnswerWithTheStoredPermClusterAndTypeTest() throws Exception {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), RmqTopic.class);
+        when(adminExt.examineBrokerClusterInfo()).thenReturn(clusterInfoWithMaster());
+        when(topicMapper.selectOne(any())).thenReturn(null);
+        doNothing().when(adminExt).createAndUpdateTopicConfig(anyString(), any(TopicConfig.class));
+        when(topicMapper.insert(any(RmqTopic.class))).thenAnswer(invocation -> {
+            RmqTopic entity = invocation.getArgument(0);
+            entity.setId(9L);
+            return 1;
+        });
+
+        TopicVO topic = new TopicVO();
+        topic.setInstanceId("open-source-local");
+        topic.setName("orders");
+        // perm, clusterId and type are omitted: the provider applies RW / the resolved cluster /
+        // NORMAL, and the response used to echo the request (all three null).
+        TopicVO created = adminClient.createTopic(topic);
+
+        assertThat(created.getId()).isEqualTo(9L);
+        assertThat(created.getPerm()).isEqualTo(org.apache.rocketmq.studio.common.domain.enums.TopicPerm.RW);
+        assertThat(created.getClusterId()).isNotBlank();
+        assertThat(created.getType()).isEqualTo(org.apache.rocketmq.studio.common.domain.enums.TopicType.NORMAL);
+    }
+
+    @Test
     void createTopicShouldOnlyWriteTargetClusterBrokersInMultiClusterTopology() throws Exception {
         TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), RmqTopic.class);
         ClusterInfo clusterInfo = clusterInfoWithTwoClusters();
@@ -1717,6 +1742,58 @@ class RocketMQAdminClientImplTest {
         assertThat(result.getId()).isEqualTo(7L);
         verify(auditService).record(eq("UPDATE_GROUP"), eq("GROUP"), eq("cg-orders"), isNull(),
                 org.mockito.ArgumentMatchers.contains("retryMaxTimes=" + retryMaxTimes), eq("SUCCESS"));
+    }
+
+    @Test
+    void updateConsumerGroupAppliesTheRequestedDeliveryOrderTypeTest() throws Exception {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), RmqGroup.class);
+        when(adminExt.examineBrokerClusterInfo()).thenReturn(clusterInfoWithMaster());
+        SubscriptionGroupConfig existing = new SubscriptionGroupConfig();
+        existing.setGroupName("cg-orders");
+        existing.setConsumeMessageOrderly(false);
+        when(adminExt.examineSubscriptionGroupConfig("10.0.0.1:10911", "cg-orders")).thenReturn(existing);
+        RmqGroup entity = new RmqGroup();
+        entity.setId(7L);
+        when(groupMapper.selectOne(any())).thenReturn(entity);
+
+        ConsumerGroupVO group = new ConsumerGroupVO();
+        group.setInstanceId("instance-a");
+        group.setName("cg-orders");
+        group.setRetryMaxTimes(16);
+        // The ordered spelling the create form and the AI tool contract submit for this field.
+        group.setDeliveryOrderType("MESSAGES_ORDER");
+
+        adminClient.updateConsumerGroup(group);
+
+        ArgumentCaptor<SubscriptionGroupConfig> written = ArgumentCaptor.forClass(SubscriptionGroupConfig.class);
+        verify(adminExt).createAndUpdateSubscriptionGroupConfig(eq("10.0.0.1:10911"), written.capture());
+        // The plan offered the switch, so the update has to reach consumeMessageOrderly instead of
+        // reporting success for a field it never wrote.
+        assertThat(written.getValue().isConsumeMessageOrderly()).isTrue();
+    }
+
+    @Test
+    void updateConsumerGroupKeepsTheBrokerFlagWhenNoDeliveryOrderTypeIsRequestedTest() throws Exception {
+        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), RmqGroup.class);
+        when(adminExt.examineBrokerClusterInfo()).thenReturn(clusterInfoWithMaster());
+        SubscriptionGroupConfig existing = new SubscriptionGroupConfig();
+        existing.setGroupName("cg-orders");
+        existing.setConsumeMessageOrderly(true);
+        when(adminExt.examineSubscriptionGroupConfig("10.0.0.1:10911", "cg-orders")).thenReturn(existing);
+        RmqGroup entity = new RmqGroup();
+        entity.setId(7L);
+        when(groupMapper.selectOne(any())).thenReturn(entity);
+
+        ConsumerGroupVO group = new ConsumerGroupVO();
+        group.setInstanceId("instance-a");
+        group.setName("cg-orders");
+        group.setRetryMaxTimes(16);
+
+        adminClient.updateConsumerGroup(group);
+
+        ArgumentCaptor<SubscriptionGroupConfig> written = ArgumentCaptor.forClass(SubscriptionGroupConfig.class);
+        verify(adminExt).createAndUpdateSubscriptionGroupConfig(eq("10.0.0.1:10911"), written.capture());
+        assertThat(written.getValue().isConsumeMessageOrderly()).isTrue();
     }
 
     @ParameterizedTest

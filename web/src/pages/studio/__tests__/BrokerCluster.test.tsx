@@ -117,8 +117,6 @@ const clusterFixture: ClusterInfo[] = [
       brokerPermission: 6,
       deleteWhen: '04',
     },
-    topicCount: 10,
-    groupCount: 5,
     tpsHistory: [],
   },
 ];
@@ -173,6 +171,50 @@ describe('BrokerCluster Page', () => {
     expect(screen.getByText('重置')).toBeInTheDocument();
   });
 
+  it('keeps a broker without runtime stats after the measured ones when sorting by TPS', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    vi.mocked(listClusters).mockResolvedValue([
+      {
+        ...clusterFixture[0],
+        brokers: [
+          {
+            name: 'broker-unmeasured',
+            addr: '10.0.1.12:10911',
+            version: '5.3.0',
+            status: 'running',
+            diskUsage: 10,
+            tpsIn: 0,
+            tpsOut: 0,
+            runtimeStatsAvailable: false,
+          },
+          {
+            name: 'broker-measured',
+            addr: '10.0.1.13:10911',
+            version: '5.3.0',
+            status: 'running',
+            diskUsage: 20,
+            tpsIn: 900,
+            tpsOut: 5,
+          },
+        ],
+      },
+    ]);
+    renderWithProviders(<BrokerCluster />);
+
+    await screen.findByText('broker-measured');
+    // The unmeasured broker's TPS cells render the placeholder, not a zero.
+    expect(screen.getAllByText('-').length).toBeGreaterThan(0);
+
+    await user.click(screen.getByText('入站 TPS'));
+
+    const rowTexts = screen.getAllByRole('row').map((row) => row.textContent ?? '');
+    const measuredIndex = rowTexts.findIndex((text) => text.includes('broker-measured'));
+    const unmeasuredIndex = rowTexts.findIndex((text) => text.includes('broker-unmeasured'));
+    expect(measuredIndex).toBeGreaterThanOrEqual(0);
+    // An unavailable TPS is not the lowest TPS, so the row must not lead the ascending order.
+    expect(unmeasuredIndex).toBeGreaterThan(measuredIndex);
+  });
+
   it('should display broker tab with data from the API', async () => {
     renderWithProviders(<BrokerCluster />);
     // Default tab is broker - data is loaded asynchronously from the service
@@ -213,6 +255,20 @@ describe('BrokerCluster Page', () => {
     await waitFor(() => expect(listInstances).toHaveBeenCalledTimes(1));
     expect(listClusters).not.toHaveBeenCalled();
     expect(screen.queryByText('broker-api-a')).not.toBeInTheDocument();
+  });
+
+  it('reports a failed instance discovery with a retry that recovers the topology', async () => {
+    vi.mocked(listInstances).mockRejectedValueOnce(new Error('instance discovery failed'));
+    const user = userEvent.setup();
+    renderWithProviders(<BrokerCluster />);
+
+    expect(await screen.findByText('实例列表加载失败，请稍后重试')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '重试' }));
+
+    await waitFor(() => expect(listInstances).toHaveBeenCalledTimes(2));
+    await screen.findAllByText('broker-api-a');
+    expect(screen.queryByText('实例列表加载失败，请稍后重试')).not.toBeInTheDocument();
   });
 
   it('should display broker status tags', async () => {
@@ -420,6 +476,24 @@ describe('BrokerCluster Page', () => {
     expect(screen.queryByText('运行中')).not.toBeInTheDocument();
   });
 
+  it('does not render a Version column for nameservers or proxies', async () => {
+    // NameServerVO/ProxyVO carry no version, so the column used to repeat the cluster's version for
+    // every node (and export it to CSV) - a value no component ever reported for that node.
+    const user = userEvent.setup();
+    renderWithProviders(<BrokerCluster />);
+    await screen.findByText('broker-api-a');
+    // The broker tab does have one, from BrokerVO.version.
+    expect(screen.getByRole('columnheader', { name: /版本|[Vv]ersion/ })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /NameServer|Nameserver/i }));
+    await screen.findAllByRole('columnheader');
+    expect(screen.queryByRole('columnheader', { name: /版本|[Vv]ersion/ })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /Proxy/ }));
+    await screen.findAllByRole('columnheader');
+    expect(screen.queryByRole('columnheader', { name: /版本|[Vv]ersion/ })).not.toBeInTheDocument();
+  });
+
   it('does not render a Connections column for nameservers', async () => {
     // The backend NameServerVO has no connection count; the column used to
     // fabricate a hardcoded 0 for every nameserver (and export it to CSV).
@@ -432,5 +506,64 @@ describe('BrokerCluster Page', () => {
     expect(
       screen.queryByRole('columnheader', { name: /连接数|[Cc]onnections/ }),
     ).not.toBeInTheDocument();
+  });
+
+  it('keeps the last topology and stays quiet when a live-refresh tick fails', async () => {
+    const visibilityState = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    vi.mocked(listClusters)
+      .mockResolvedValueOnce(clusterFixture)
+      .mockRejectedValue(new Error('instance down'));
+    renderWithProviders(<BrokerCluster />);
+    await screen.findByText('broker-api-a');
+
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole('switch'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+
+    // The failing silent tick neither blanks the table nor toasts on every interval.
+    expect(screen.getByText('broker-api-a')).toBeInTheDocument();
+    expect(screen.queryByText('刷新失败')).not.toBeInTheDocument();
+
+    // An explicit refresh after the outage keeps the loud failure: data clears and one toast shows.
+    await act(async () => {
+      fireEvent.click(screen.getByText('重置'));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.queryByText('broker-api-a')).not.toBeInTheDocument();
+    expect(screen.getByText('刷新失败')).toBeInTheDocument();
+    visibilityState.mockRestore();
+  });
+
+  it('clears the spinner when a live-refresh tick supersedes a pending explicit refresh', async () => {
+    const visibilityState = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const explicit = createDeferred<ClusterInfo[]>();
+    vi.mocked(listClusters)
+      .mockResolvedValueOnce(clusterFixture)
+      .mockReturnValueOnce(explicit.promise)
+      .mockResolvedValue(clusterFixture);
+    const { container } = renderWithProviders(<BrokerCluster />);
+    await screen.findByText('broker-api-a');
+
+    vi.useFakeTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByText('重置'));
+    });
+    // antd's Spin turns the spinner on through a debounce timer.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(container.querySelector('.ant-spin-spinning')).not.toBeNull();
+
+    // The tick becomes the latest request, so the explicit refresh can no longer clear the spinner.
+    fireEvent.click(screen.getByRole('switch'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(container.querySelector('.ant-spin-spinning')).toBeNull();
+
+    await act(async () => explicit.resolve(clusterFixture));
+    visibilityState.mockRestore();
   });
 });

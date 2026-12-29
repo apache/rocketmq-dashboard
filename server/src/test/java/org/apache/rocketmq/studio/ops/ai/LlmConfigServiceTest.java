@@ -173,6 +173,67 @@ class LlmConfigServiceTest {
     }
 
     @Test
+    void saveConfigAllowsClearingTheStoredApiKeyForHttpEngines() {
+        llmConfigService.saveConfig(LlmConfigVO.builder()
+                .provider("openai")
+                .engine("http")
+                .apiBase("https://api.openai.com/v1")
+                .model("gpt-4o")
+                .clearApiKey(true)
+                .build());
+
+        ArgumentCaptor<GeneralSettingsVO> captor = ArgumentCaptor.forClass(GeneralSettingsVO.class);
+        verify(settingsService).saveGeneralSettings(captor.capture());
+        assertThat(captor.getValue().getApiKey()).isEmpty();
+        assertThat(captor.getValue().isClearApiKey()).isTrue();
+
+        when(settingsService.getGeneralSettings()).thenReturn(captor.getValue());
+        LlmConfigVO reloaded = llmConfigService.getConfig();
+        assertThat(reloaded.getApiKey()).isEmpty();
+        assertThat(reloaded.isEnabled()).isFalse();
+        assertThat(reloaded.isReady()).isFalse();
+    }
+
+    @Test
+    void testConfigStillRequiresAnApiKeyForHttpEngines() {
+        LlmOperationResultVO result = llmConfigService.testConfig(LlmConfigVO.builder()
+                .provider("openai")
+                .engine("http")
+                .apiBase("https://api.openai.com/v1")
+                .model("gpt-4o")
+                .clearApiKey(true)
+                .build());
+
+        assertThat(result.getStatus()).isNotZero();
+        assertThat(result.getCode()).isEqualTo("llm.config.missing_api_key");
+    }
+
+    @Test
+    void saveConfigStillRejectsAMissingApiKeyWithoutTheClearIntent() {
+        when(settingsService.getGeneralSettings()).thenReturn(GeneralSettingsVO.builder()
+                .theme("dark")
+                .compact(true)
+                .desktopNotify(true)
+                .notifySound(false)
+                .sessionTimeout(45)
+                .requireLogin(true)
+                .llmProvider("openai")
+                .apiKey("")
+                .model("gpt-4o")
+                .baseUrl("https://api.openai.com/v1")
+                .build());
+
+        assertThatThrownBy(() -> llmConfigService.saveConfig(LlmConfigVO.builder()
+                .provider("openai")
+                .engine("http")
+                .apiBase("https://api.openai.com/v1")
+                .model("gpt-4o")
+                .build()))
+                .isInstanceOf(LlmGatewayException.class)
+                .hasMessageContaining("API key");
+    }
+
+    @Test
     void saveConfigShouldPreserveGeneralSettingsAndStoreLlmFields() {
         LlmConfigVO config = LlmConfigVO.builder()
                 .provider("deepseek")
@@ -641,6 +702,24 @@ class LlmConfigServiceTest {
         assertThat(result.getStatus()).isEqualTo(1);
         assertThat(result.getCode()).isEqualTo("llm.config.invalid_max_tokens");
         assertThat(result.getHint()).contains("200000");
+    }
+
+    @Test
+    void saveConfigShouldRejectAModelLongerThanTheAiRecordColumnsTest() {
+        LlmConfigVO config = llmConfigService.getConfig();
+        config.setModel("m".repeat(129));
+
+        // rmq_ai_conversation.model and rmq_ai_run.model store the id verbatim in VARCHAR(128):
+        // accepting it here would let the conversation's first message fail on the insert instead.
+        assertThatThrownBy(() -> llmConfigService.saveConfig(config))
+                .isInstanceOfSatisfying(LlmGatewayException.class, error -> {
+                    assertThat(error.getStatusCode()).isEqualTo(400);
+                    assertThat(error.getCode()).isEqualTo("llm.config.invalid_model");
+                });
+
+        // The column width itself is storable: one character less must still be accepted.
+        config.setModel("m".repeat(128));
+        llmConfigService.saveConfig(config);
     }
 
     @Test
