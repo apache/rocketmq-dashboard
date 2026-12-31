@@ -3046,6 +3046,14 @@ const translations: Record<string, Record<Lang, string>> = {
   'cluster.probeBrokers': { zh: 'Broker 列表', en: 'Brokers' },
   'cluster.probeElapsed': { zh: '耗时 (ms)', en: 'Elapsed (ms)' },
   'cluster.configTitle': { zh: '配置 - {name}', en: 'Config - {name}' },
+  'cluster.configInstanceUnresolved': {
+    zh: '无法为此集群确定唯一的 Apache 实例，请检查 NameServer 地址。',
+    en: 'Cannot identify a unique Apache instance for this cluster. Check the NameServer address.',
+  },
+  'cluster.configReadFailed': {
+    zh: '无法读取 Broker 配置，暂不能修改。',
+    en: 'Broker configuration could not be loaded, so it cannot be edited.',
+  },
   'cluster.configUpdated': { zh: '配置已更新', en: 'Configuration updated' },
   'cluster.configPartiallyUpdated': {
     zh: '部分 Broker 配置已更新，请检查：{brokers}',

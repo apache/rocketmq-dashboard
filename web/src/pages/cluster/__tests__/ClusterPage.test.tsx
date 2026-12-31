@@ -36,6 +36,7 @@ const clusterServiceMocks = vi.hoisted(() => ({
   createNameserverRegistry: vi.fn(),
   deleteNameserverRegistry: vi.fn(),
   getBrokerConfigDiff: vi.fn(),
+  getCluster: vi.fn(),
   getNameServerConfigDiff: vi.fn(),
   listClusters: vi.fn(),
   listK8sCerts: vi.fn(),
@@ -211,7 +212,7 @@ describe('Cluster page', () => {
       {
         id: 10,
         name: 'instance-1',
-        endpoint: 'namesrv-1:9876',
+        endpoint: buildCluster().endpoint,
         type: 'DIRECT',
         vendor: 'APACHE',
         remark: '',
@@ -223,6 +224,7 @@ describe('Cluster page', () => {
     ]);
     clusterServiceMocks.listClusters.mockReset().mockResolvedValue([buildCluster()]);
     clusterServiceMocks.listRegistryClusters.mockReset().mockResolvedValue([buildCluster()]);
+    clusterServiceMocks.getCluster.mockReset().mockResolvedValue(buildCluster());
     clusterServiceMocks.listK8sCerts.mockReset().mockResolvedValue([
       {
         id: 1,
@@ -513,6 +515,122 @@ describe('Cluster page', () => {
     expect(within(dialog).getByText('defaultTopicQueueNums=16')).toBeInTheDocument();
     expect(within(dialog).getByRole('row', { name: /写队列数/ })).toHaveTextContent('16');
   });
+
+  it('previews and saves using the selected registry row instead of the first instance', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const instance = {
+      type: 'DIRECT',
+      vendor: 'APACHE',
+      remark: '',
+      topicCount: 0,
+      consumerGroupCount: 0,
+      gmtCreate: '',
+      gmtModified: '',
+    } as const;
+    const cluster = buildCluster();
+    const otherEndpoint = '10.102.5.1:9876';
+    const otherCluster = {
+      ...cluster,
+      name: 'another-registry-entry',
+      endpoint: otherEndpoint,
+      config: null as unknown as ClusterInfo['config'],
+      nameServers: [{ addr: otherEndpoint, status: 'healthy' }],
+      brokers: [{ ...cluster.brokers[0], addr: '10.102.5.11:10911' }],
+    };
+    instanceServiceMocks.listInstances.mockResolvedValue([
+      { ...instance, id: 1, name: 'instance-a', endpoint: cluster.endpoint },
+      { ...instance, id: 2, name: 'instance-b', endpoint: otherEndpoint },
+    ]);
+    clusterServiceMocks.listRegistryClusters.mockResolvedValue([cluster, otherCluster]);
+    clusterServiceMocks.getCluster.mockResolvedValue({
+      ...otherCluster,
+      config: { ...cluster.config, autoCreateTopicEnable: true, autoCreateSubscriptionGroup: true },
+    });
+    renderWithRoute(<ClusterPage />, '/cluster?instanceId=instance-a');
+
+    const row = await screen.findByRole('row', { name: /10\.102\.5\.11:10911/ });
+    expect(clusterServiceMocks.listClusters).toHaveBeenCalledWith('instance-a');
+    await user.click(within(row).getByRole('button', { name: /^配\s*置$/ }));
+    const dialog = await screen.findByRole('dialog', { name: /配置 - another-registry-entry/ });
+    expect(clusterServiceMocks.getCluster).toHaveBeenCalledWith(cluster.id, 'instance-b');
+    expect(within(dialog).getByLabelText('自动创建 Topic')).toBeChecked();
+    expect(within(dialog).getByLabelText('自动创建订阅组')).toBeChecked();
+    await user.click(within(dialog).getByRole('button', { name: /预\s*览/ }));
+    await waitFor(() => expect(clusterServiceMocks.previewClusterConfig).toHaveBeenCalledTimes(1));
+    await user.click(within(dialog).getByRole('button', { name: /^OK$/ }));
+    await waitFor(() => expect(clusterServiceMocks.updateClusterConfig).toHaveBeenCalledTimes(1));
+
+    const target = expect.objectContaining({
+      id: cluster.id,
+      instanceId: 'instance-b',
+      autoCreateTopicEnable: true,
+      autoCreateSubscriptionGroup: true,
+    });
+    expect(clusterServiceMocks.previewClusterConfig).toHaveBeenCalledWith(target);
+    expect(clusterServiceMocks.updateClusterConfig).toHaveBeenCalledWith(target);
+  });
+
+  it.each([
+    { scenario: 'no matching instance', endpoints: ['namesrv-a:9876'] },
+    { scenario: 'ambiguous ownership', endpoints: ['10.101.2.1:9876', '10.101.2.1:9876'] },
+  ])('does not open Broker configuration with $scenario', async ({ endpoints }) => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    const error = vi.spyOn(message, 'error').mockImplementation(vi.fn());
+    instanceServiceMocks.listInstances.mockResolvedValue(
+      endpoints.map((endpoint, index) => ({
+        id: index + 1,
+        name: 'instance-' + index,
+        endpoint,
+        type: 'DIRECT',
+        vendor: 'APACHE',
+        remark: '',
+        topicCount: 0,
+        consumerGroupCount: 0,
+        gmtCreate: '',
+        gmtModified: '',
+      })),
+    );
+    renderWithProviders(<ClusterPage />);
+
+    const row = await screen.findByRole('row', { name: /10\.101\.2\.11:10911/ });
+    await user.click(within(row).getByRole('button', { name: /^配\s*置$/ }));
+
+    expect(error).toHaveBeenCalledWith(
+      '无法为此集群确定唯一的 Apache 实例，请检查 NameServer 地址。',
+    );
+    expect(screen.queryByRole('dialog', { name: /配置 - rocketmq-prod/ })).not.toBeInTheDocument();
+    expect(clusterServiceMocks.previewClusterConfig).not.toHaveBeenCalled();
+    expect(clusterServiceMocks.updateClusterConfig).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { scenario: 'unavailable', config: null },
+    { scenario: 'incomplete', config: { fileReservedTime: 72 } },
+  ])(
+    'does not open Broker configuration when the scoped snapshot is $scenario',
+    async ({ config }) => {
+      const user = userEvent.setup({ pointerEventsCheck: 0 });
+      const error = vi.spyOn(message, 'error').mockImplementation(vi.fn());
+      const cluster = {
+        ...buildCluster(),
+        config: null as unknown as ClusterInfo['config'],
+      };
+      clusterServiceMocks.listRegistryClusters.mockResolvedValue([cluster]);
+      clusterServiceMocks.getCluster.mockResolvedValue({ ...cluster, config });
+      renderWithProviders(<ClusterPage />);
+
+      const row = await screen.findByRole('row', { name: /10\.101\.2\.11:10911/ });
+      await user.click(within(row).getByRole('button', { name: /^配\s*置$/ }));
+
+      expect(clusterServiceMocks.getCluster).toHaveBeenCalledWith(cluster.id, 'instance-1');
+      expect(error).toHaveBeenCalledWith('无法读取 Broker 配置，暂不能修改。');
+      expect(
+        screen.queryByRole('dialog', { name: /配置 - rocketmq-prod/ }),
+      ).not.toBeInTheDocument();
+      expect(clusterServiceMocks.previewClusterConfig).not.toHaveBeenCalled();
+      expect(clusterServiceMocks.updateClusterConfig).not.toHaveBeenCalled();
+    },
+  );
 
   it('submits a broker config update once per confirmation', async () => {
     const user = userEvent.setup({ pointerEventsCheck: 0 });
