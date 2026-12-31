@@ -94,6 +94,22 @@ const renderHome = () =>
   );
 
 describe('HomePage LLM models', () => {
+  it.each([
+    { locale: 'zh', placeholder: '向 RocketMQ Bot 提问' },
+    { locale: 'en', placeholder: 'Ask RocketMQ Bot' },
+  ])(
+    'uses the translated $locale placeholder without an encryption claim',
+    async ({ locale, placeholder }) => {
+      localStorage.setItem('rocketmq-studio-language', locale);
+      try {
+        renderHome();
+        expect(await screen.findByPlaceholderText(placeholder)).toBeInTheDocument();
+      } finally {
+        localStorage.removeItem('rocketmq-studio-language');
+      }
+    },
+  );
+
   const openModelSelector = async (
     container: HTMLElement,
     user: ReturnType<typeof userEvent.setup>,
@@ -163,10 +179,7 @@ describe('HomePage LLM models', () => {
     renderHome();
     await screen.findByText('deepseek-v4-flash');
 
-    await user.type(
-      screen.getByPlaceholderText('向 RocketMQ Bot 提问，全程加密、安全、可信'),
-      '查看集群状态{enter}',
-    );
+    await user.type(screen.getByPlaceholderText('向 RocketMQ Bot 提问'), '查看集群状态{enter}');
 
     await waitFor(() => {
       expect(navigateMock).toHaveBeenCalledWith('/ai', {
@@ -189,10 +202,7 @@ describe('HomePage LLM models', () => {
     renderHome();
     await screen.findByText('qwen4-max');
 
-    await user.type(
-      screen.getByPlaceholderText('向 RocketMQ Bot 提问，全程加密、安全、可信'),
-      '查看集群状态{enter}',
-    );
+    await user.type(screen.getByPlaceholderText('向 RocketMQ Bot 提问'), '查看集群状态{enter}');
 
     await waitFor(() => {
       expect(navigateMock).toHaveBeenCalledWith('/ai', {
@@ -247,10 +257,7 @@ describe('HomePage LLM models', () => {
     renderHome();
     await screen.findByText('qwen4-max');
 
-    await user.type(
-      screen.getByPlaceholderText('向 RocketMQ Bot 提问，全程加密、安全、可信'),
-      '查看集群状态{enter}',
-    );
+    await user.type(screen.getByPlaceholderText('向 RocketMQ Bot 提问'), '查看集群状态{enter}');
 
     await waitFor(() => {
       expect(navigateMock).toHaveBeenCalledWith('/ai', {
@@ -267,7 +274,7 @@ describe('HomePage LLM models', () => {
   it('does not submit while an input method composition is being confirmed', async () => {
     renderHome();
     await screen.findByText('qwen4-max');
-    const input = screen.getByPlaceholderText('向 RocketMQ Bot 提问，全程加密、安全、可信');
+    const input = screen.getByPlaceholderText('向 RocketMQ Bot 提问');
 
     fireEvent.change(input, { target: { value: '查看集群状态' } });
     fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
@@ -312,7 +319,7 @@ describe('HomePage LLM models', () => {
     // The composer only explains a missing configuration when it has one, so a failed load
     // would otherwise leave the box disabled with no reason and no way to retry.
     expect(await screen.findByText('加载AI配置失败')).toBeInTheDocument();
-    const input = screen.getByPlaceholderText('向 RocketMQ Bot 提问，全程加密、安全、可信');
+    const input = screen.getByPlaceholderText('向 RocketMQ Bot 提问');
     await user.type(input, '查看集群状态{enter}');
     expect(navigateMock).not.toHaveBeenCalled();
 

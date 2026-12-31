@@ -618,10 +618,7 @@ describe('AiPage', () => {
       await screen.findByText('qwen-plus', { selector: '.ant-select-item-option-content span' }),
     );
     await waitFor(() => expect(homeSelector.closest('.ant-select')).toHaveTextContent('qwen-plus'));
-    await user.type(
-      screen.getByPlaceholderText('向 RocketMQ Bot 提问，全程加密、安全、可信'),
-      '查看集群状态{Enter}',
-    );
+    await user.type(screen.getByPlaceholderText('向 RocketMQ Bot 提问'), '查看集群状态{Enter}');
     await waitFor(() => expect(readProbeLocation().pathname).toBe('/ai/c/7'));
     await waitFor(() => expect(getLlmModels).toHaveBeenCalled());
 
