@@ -192,16 +192,22 @@ public class AiRunService {
                     "No model is configured for the " + engine + " engine",
                     "Pick a model in the AI settings.");
         }
+        // The run row snapshots this id into a VARCHAR(128) column, and the configured model can
+        // outlive the check that bounds the request override: fail with a 400 here instead of
+        // letting the insert answer 500.
+        LlmConfigService.requireStorableModel(model);
 
-        // Admission: one active run per conversation, which is what makes a single writer per timeline
-        // a guarantee rather than a hope.
+        // Choose the candidate turn BEFORE checking for an active run. If another request is admitted
+        // after this read, it claims this same turn and the unique key below rejects one of us. Reading
+        // MAX(turn) after an idle check would instead let that stale check admit a different turn while
+        // the other request is still active, bypassing the single-writer guarantee.
+        int turn = runRepository.maxTurn(conversationId) + 1;
         runRepository.findActiveByConversationId(conversationId).ifPresent(active -> {
             log.info("refusing a second run for conversation {}: run {} is {}",
                     conversationId, active.getId(), active.getStatus());
             throw busy();
         });
 
-        int turn = runRepository.maxTurn(conversationId) + 1;
         // MAX(seq) and never rmq_ai_conversation.last_seq: that column is a cache for the reconnect fast
         // path and a run that died mid-flush leaves it low, which would reuse timeline positions.
         int seedSeq = eventRepository.maxSeq(conversationId);
@@ -309,6 +315,11 @@ public class AiRunService {
         // in between — already persisted, so their live frames are gone, and beyond the client's own
         // cursor, so it would never fetch them either.
         int cursor = Math.max(0, afterSeq);
+        // The cursor is conversation-wide, but this endpoint replays one run. Earlier turns must
+        // not consume its bounded replay budget. A missing legacy startSeq has no safe shortcut.
+        if (run.getStartSeq() != null && run.getStartSeq() > 0) {
+            cursor = Math.max(cursor, run.getStartSeq() - 1);
+        }
         boolean terminalReplayed = false;
         int replayedRows = 0;
         try {
@@ -316,8 +327,13 @@ public class AiRunService {
                 List<RmqAiEvent> rows = eventRepository.findByConversationIdAfterSeq(run.getConversationId(),
                         cursor, AiConversationService.DEFAULT_TIMELINE_LIMIT);
                 for (RmqAiEvent row : rows) {
-                    session.noteWatermark(row.getSeq());
                     cursor = row.getSeq();
+                    if (!Objects.equals(run.getId(), row.getRunId())) {
+                        continue;
+                    }
+                    // Only this run's replay advances its live-frame deduplication watermark.
+                    // Do not cap by endSeq: a reaped run can retain its admission-time value.
+                    session.noteWatermark(row.getSeq());
                     Optional<TimelineEvent> event = AiEventCodec.read(objectMapper, row);
                     if (event.isEmpty()) {
                         continue;

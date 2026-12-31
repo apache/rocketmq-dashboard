@@ -539,6 +539,51 @@ GET /api/instances/{instanceId}/capabilities
 | `accessType` | `string` | 接入类型: `PROXY_LOCAL` / `PROXY_CLUSTER` / `DIRECT` 等 |
 | `capabilities` | `string[]` | 能力列表: `TOPIC_MANAGEMENT` / `CONSUMER_GROUP_MANAGEMENT` / `MESSAGE_QUERY` / `MESSAGE_TRACE` / `ACL_MANAGEMENT` / `DLQ_MANAGEMENT` |
 
+### 3.6 批量删除实例
+
+```
+POST /api/instances/delete-batch
+```
+
+**Request Body:**
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `ids` | `string[]` | 是 | 要删除的实例标识；服务端会去除空白项并对重复标识去重 |
+
+**Response `data`:** `BatchDeleteResult`
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `deleted` | `number` | 成功删除的实例数量 |
+| `failed` | `string[]` | 未删除条目的标识及失败原因；单个失败不会阻止其他条目继续处理 |
+
+### 3.7 导入云实例
+
+```
+POST /api/instances/import-cloud
+```
+
+**Request Body:**
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `vendor` | `string` | 是 | 云厂商：`ALIYUN` 或 `TENCENT` |
+| `credentialId` | `number` | 是 | 已保存的对应厂商云凭证 ID |
+
+**Response `data`:** `CloudImportResult`
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `discovered` | `number` | 云目录中发现的实例数 |
+| `imported` | `number` | 成功创建的实例数 |
+| `skipped` | `number` | 已存在而跳过的实例数 |
+| `failed` | `string[]` | 失败详情；只保留有界数量的明细 |
+| `failedCount` | `number` | 失败总数，可能大于 `failed.length` |
+| `failureDetailsTruncated` | `boolean` | 是否因明细上限省略了部分失败信息 |
+
+云目录、区域或单个实例失败会汇总到响应中，不会回滚已经成功导入的实例。
+
 ---
 
 ## 4. 集群管理 Cluster / NameServer / Proxy
@@ -566,8 +611,6 @@ GET /api/clusters
 | `proxies` | `ProxyInfo[]` | Proxy 节点列表 |
 | `nameServers` | `NameServerInfo[]` | NameServer 节点列表 |
 | `config` | `ClusterConfig` | 集群配置 |
-| `topicCount` | `number` | Topic 数量 |
-| `groupCount` | `number` | 消费组数量 |
 | `tpsHistory` | `number[]` | TPS 历史数据 |
 
 #### BrokerInfo
@@ -1323,6 +1366,9 @@ GET /api/topics/:name/routes
 |------|------|------|
 | `brokerName` | `string` | Broker 名称 |
 | `brokerAddr` | `string` | Broker 地址 |
+| `masterAddr` | `string` | Master 地址，缺少 Master 时为空 |
+| `brokerAddrs` | `object` | Broker ID 到地址的映射，ID `0` 表示 Master |
+| `brokerIds` | `number[]` | 返回的 Broker ID |
 | `writeQueues` | `number` | 写队列数 |
 | `readQueues` | `number` | 读队列数 |
 | `perm` | `string` | 权限 |
@@ -1442,8 +1488,8 @@ GET /api/liteTopic/session/:sessionId
 | `status` | `string` | 会话状态 |
 | `totalMessages` | `number` | 消息总数 |
 | `consumedMessages` | `number` | 已消费消息数 |
+| `consumedScanTruncated` | `boolean` | 已消费消息数是否为下限：`true` 时消费位点扫描在 lite topic 上限处截断，`consumedMessages` 只是下界 |
 | `pendingMessages` | `number` | 待消费消息数 |
-| `popProgress` | `number` | 消费进度 |
 | `liteTopicCreationCount` | `number` | 会话内创建的 Topic 数 |
 | `liteTopics` | `object[]` | 会话内 Topic：`topicName` / `status` / `ttlRemaining` |
 

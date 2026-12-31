@@ -19,6 +19,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useState,
   useRef,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -262,6 +263,13 @@ const Composer = ({
   const innerRef = useRef<HTMLTextAreaElement>(null);
   const textarea = textareaRef ?? innerRef;
 
+  const [modelSearch, setModelSearch] = useState('');
+  const composerModelOptions = useMemo(() => {
+    const q = modelSearch.trim();
+    if (!q || modelOptions.some((o) => o.value === q)) return modelOptions;
+    return [...modelOptions, { value: q, label: q }];
+  }, [modelOptions, modelSearch]);
+
   const chatModeOptions = useMemo<Array<{ value: ChatMode; label: string }>>(
     () => [
       { value: 'chat', label: t('ai.mode.chat') },
@@ -396,7 +404,14 @@ const Composer = ({
                 aria-label={t('llm.model')}
                 value={model || undefined}
                 onChange={(value: string) => onModelChange(value)}
-                options={modelOptions}
+                options={composerModelOptions}
+                showSearch
+                filterOption={(input, option) =>
+                  String(option?.value ?? '')
+                    .toLowerCase()
+                    .includes(input.toLowerCase())
+                }
+                onSearch={setModelSearch}
                 loading={modelsLoading}
                 disabled={disabled || !canSelectModel}
                 variant="borderless"

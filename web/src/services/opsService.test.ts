@@ -258,6 +258,54 @@ describe('ops service mock data', () => {
     );
   });
 
+  it('assigns unique ids to rules created or imported in the same millisecond', async () => {
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_750_000_000_000);
+    try {
+      const first = await createAlertRule({ metric: 'broker.tps', threshold: 100, name: 'same-tick-first', channels: ['email'] });
+      const second = await createAlertRule({ metric: 'broker.tps', threshold: 200, name: 'same-tick-second', channels: ['email'] });
+      const imported = await importAlertRulesTransfer(
+        {
+          version: 1,
+          domain: 'CLUSTER',
+          rules: [
+            {
+              name: 'same-tick-import-1',
+              metric: 'consumer.lag.total',
+              operator: '>',
+              threshold: 100,
+              duration: '5m',
+              channels: ['email'],
+              enabled: true,
+              description: 'same-tick import',
+            },
+            {
+              name: 'same-tick-import-2',
+              metric: 'consumer.lag.total',
+              operator: '>',
+              threshold: 200,
+              duration: '5m',
+              channels: ['email'],
+              enabled: true,
+              description: 'same-tick import',
+            },
+          ],
+        },
+        'CLUSTER',
+      );
+      const afterImport = await createAlertRule({ metric: 'broker.tps', threshold: 300, name: 'same-tick-third', channels: ['email'] });
+
+      const ids = [first.id, second.id, afterImport.id, ...imported.map((rule) => rule.id)];
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(afterImport.id).toBeGreaterThan(Math.max(first.id, second.id));
+
+      for (const id of ids) await deleteAlertRule(id, 'CLUSTER');
+      const remaining = await listAlertRules('CLUSTER');
+      expect(remaining.map((rule) => rule.id)).not.toContain(first.id);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it('imports and exports alert rules within the selected domain only', async () => {
     const imported = await importAlertRulesTransfer(
       {
@@ -330,6 +378,37 @@ describe('ops service mock data', () => {
     expect((await listSystemAlerts()).find((alert) => alert.id === target!.id)?.acknowledged).toBe(
       true,
     );
+  });
+
+  it('rejects ending a maintenance window the mock inventory does not have Test', async () => {
+    const silence = await createAlertSilence({
+      startsAt: '2026-10-16T00:00:00Z',
+      endsAt: '2026-10-16T01:00:00Z',
+      reason: 'missing-silence-contract-test',
+    });
+    const missingId = silence.id + 1;
+
+    // The endpoint answers 404 "Alert silence not found: <id>" (AlertSilenceService.delete);
+    // ending a maintenance window the store does not have must not read as a success.
+    await expect(deleteAlertSilence(missingId)).rejects.toThrow(
+      `Alert silence not found: ${missingId}`,
+    );
+    expect((await listAlertSilences()).map((item) => item.id)).toEqual([silence.id]);
+
+    await deleteAlertSilence(silence.id);
+    expect((await listAlertSilences()).map((item) => item.id)).toEqual([]);
+  });
+
+  it('still ends a maintenance window the mock inventory has Test', async () => {
+    const silence = await createAlertSilence({
+      startsAt: '2026-10-16T02:00:00Z',
+      endsAt: '2026-10-16T03:00:00Z',
+      reason: 'existing-silence-contract-test',
+    });
+
+    await expect(deleteAlertSilence(silence.id)).resolves.toBeUndefined();
+
+    expect((await listAlertSilences()).map((item) => item.id)).not.toContain(silence.id);
   });
 
   it('returns copied audit records', async () => {

@@ -368,7 +368,7 @@ const ClientsPage = () => {
         matches('clusterName', connection.clusterName) &&
         matches('type', connection.type) &&
         matches('protocol', connection.protocol ?? UNKNOWN_PROTOCOL) &&
-        matches('language', connection.language ?? ''),
+        matches('language', connection.language ?? UNKNOWN_LANGUAGE),
     );
   }, [columnFilters, filtered]);
 
@@ -430,6 +430,7 @@ const ClientsPage = () => {
       title: t('common.type'),
       dataIndex: 'type',
       key: 'type',
+      align: 'center' as const,
       width: 100,
       filters: [
         { text: 'Producer', value: 'Producer' },
@@ -458,6 +459,7 @@ const ClientsPage = () => {
       title: t('clients.protocol'),
       dataIndex: 'protocol',
       key: 'protocol',
+      align: 'center' as const,
       width: 110,
       filters: [
         { text: 'gRPC', value: 'gRPC' },
@@ -488,19 +490,28 @@ const ClientsPage = () => {
       title: t('clients.language'),
       dataIndex: 'language',
       key: 'language',
+      align: 'center' as const,
       width: 100,
-      filters: Object.entries(languageConfig).map(([value, config]) => ({
-        text: config.label,
-        value,
-      })),
+      filters: [
+        ...Object.entries(languageConfig).map(([value, config]) => ({
+          text: config.label,
+          value,
+        })),
+        // Rows whose broker-reported language has no known counterpart are tagged "unknown" and
+        // grouped into the distribution's unknown bucket; without this option the table cannot be
+        // filtered down to them, the way the protocol column can.
+        { text: t('common.unknown'), value: UNKNOWN_LANGUAGE },
+      ],
       filteredValue: columnFilters.language ?? null,
-      onFilter: (value, record) => record.language === value,
+      onFilter: (value, record) =>
+        value === UNKNOWN_LANGUAGE ? !record.language : record.language === value,
       render: (lang?: string | null) => renderLanguageTag(lang),
     },
     {
       title: t('common.version'),
       dataIndex: 'version',
       key: 'version',
+      align: 'center' as const,
       width: 90,
       render: displayMetadata,
     },
@@ -527,9 +538,22 @@ const ClientsPage = () => {
       title: t('common.status'),
       dataIndex: 'status',
       key: 'status',
+      align: 'center' as const,
       width: 90,
       render: (status: ClientResourceSummary['status']) => (
         <Tag color={healthStatusColor[status]}>{t(healthStatusTextKey[status])}</Tag>
+      ),
+    },
+    {
+      title: t('clients.cluster'),
+      dataIndex: 'cluster',
+      key: 'cluster',
+      width: 120,
+      ellipsis: { showTitle: false },
+      render: (cluster: string) => (
+        <Text style={diagnosticCellLine} title={cluster}>
+          {cluster}
+        </Text>
       ),
     },
     {
@@ -550,6 +574,7 @@ const ClientsPage = () => {
       title: t('common.type'),
       dataIndex: 'type',
       key: 'resourceType',
+      align: 'center' as const,
       width: 100,
       render: (type: string) => (
         <Text style={{ fontSize: 14 }}>{(typeConfig[type] ?? { label: type }).label}</Text>
@@ -670,6 +695,21 @@ const ClientsPage = () => {
       width: 160,
       ellipsis: true,
       render: (resource?: string) => resource || '-',
+    },
+    {
+      title: t('clients.cluster'),
+      dataIndex: 'cluster',
+      key: 'cluster',
+      width: 120,
+      ellipsis: { showTitle: false },
+      render: (cluster?: string) =>
+        cluster ? (
+          <Text style={diagnosticCellLine} title={cluster}>
+            {cluster}
+          </Text>
+        ) : (
+          <Text type="secondary">-</Text>
+        ),
     },
     {
       title: t('clients.diagnosticEvidence'),

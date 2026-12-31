@@ -398,7 +398,11 @@ public class InstanceService {
                                                   CloudImportAccumulator result) {
         log.info("Cloud import finished: vendor={}, credentialId={}, discovered={}, imported={}, skipped={}, failed={}",
                 vendor, credentialId, result.discovered, result.imported, result.skipped, result.failedCount);
-        recordAudit("IMPORT_CLOUD_INSTANCES", "INSTANCE", String.valueOf(credentialId), null,
+        // The resource of an import is the credential it read, not an instance: the timeline drawer
+        // looks rows up by (resourceType, resourceName), so "INSTANCE" + a credential id attributed
+        // the operation to whichever instance happens to carry that id, while the credential's own
+        // history - where an auditor looks for what was done with it - showed nothing.
+        recordAudit("IMPORT_CLOUD_INSTANCES", "CLOUD_CREDENTIAL", String.valueOf(credentialId), null,
                 "vendor=" + vendor + ", imported=" + result.imported + ", skipped=" + result.skipped
                         + ", failed=" + result.failedCount,
                 cloudImportAuditResult(result.imported, result.failedCount));
@@ -629,6 +633,13 @@ public class InstanceService {
     }
 
     /** Free-text fields of rmq_instance, capped at the width of their column. */
+    /**
+     * Upper bound of one batch delete. Every other batch input in the repository is bounded the
+     * same way (import topics / consumer groups, selected DLQ resends) because each entry costs a
+     * lookup and a transaction of its own.
+     */
+    static final int MAX_BATCH_DELETE_INSTANCES = 100;
+
     static final int MAX_INSTANCE_ENDPOINT_LENGTH = 512;
     static final int MAX_INSTANCE_REMARK_LENGTH = 255;
     static final int MAX_INSTANCE_CREDENTIAL_REF_LENGTH = 128;
@@ -803,6 +814,10 @@ public class InstanceService {
                 .toList();
         if (normalizedIds.isEmpty()) {
             throw new BusinessException(400, "Instance IDs are required");
+        }
+        if (normalizedIds.size() > MAX_BATCH_DELETE_INSTANCES) {
+            throw new BusinessException(400,
+                    "At most " + MAX_BATCH_DELETE_INSTANCES + " instances are allowed per batch");
         }
         int deleted = 0;
         List<String> failed = new ArrayList<>();

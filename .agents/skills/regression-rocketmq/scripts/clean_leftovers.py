@@ -27,7 +27,7 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-E2E_DIR = Path(os.getenv("E2E_DIR", Path(__file__).resolve().parents[5] / "rocketmq-studio-docs" / "e2e-tests"))
+E2E_DIR = Path(os.getenv("E2E_DIR", Path(__file__).resolve().parents[4] / "e2e-tests"))
 load_dotenv(E2E_DIR / ".env")
 
 BASE = os.getenv("STUDIO_URL", "").rstrip("/")

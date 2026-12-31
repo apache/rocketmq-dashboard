@@ -195,9 +195,10 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
                         return;
                     }
                     // A parent topic can be sharded across brokers; the group binding is reported
-                    // by whichever broker owns the lite topic, so union across masters.
+                    // by whichever broker owns the lite topic, so union across masters and remember
+                    // which master reported each group for the per-broker backlog lookups.
                     parents.computeIfAbsent(parent, key -> new ParentTopicAccumulator(key, master))
-                            .groups.addAll(groups);
+                            .recordGroups(master, groups);
                 });
             }
         }
@@ -215,13 +216,21 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
         summary.setMaxTTL(ttlMillis);
 
         int topicCount = 0;
-        try {
-            GetParentTopicInfoResponseBody parentInfo = admin.getParentTopicInfo(parent.brokerAddr, parent.parentTopic);
-            if (parentInfo != null) {
-                topicCount = Math.max(parentInfo.getLiteTopicCount(), 0);
+        Set<String> countMasters = parent.reportingMasters.isEmpty()
+                ? Set.of(parent.firstBrokerAddr)
+                : parent.reportingMasters;
+        for (String master : countMasters) {
+            try {
+                GetParentTopicInfoResponseBody parentInfo = admin.getParentTopicInfo(master, parent.parentTopic);
+                if (parentInfo != null) {
+                    // A sharded parent exists on every master that reported it, so the total
+                    // lite topic count is the sum across those brokers.
+                    topicCount += Math.max(parentInfo.getLiteTopicCount(), 0);
+                }
+            } catch (Exception failure) {
+                log.debug("Failed to read parent topic info for {} on {}: {}",
+                        parent.parentTopic, master, failure.getMessage());
             }
-        } catch (Exception failure) {
-            log.debug("Failed to read parent topic info for {}: {}", parent.parentTopic, failure.getMessage());
         }
 
         long totalBacklog = 0;
@@ -230,7 +239,9 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
         int consumerCount = 0;
         int sessionBudget = MAX_LITE_SESSION_SCAN;
         for (String group : parent.groups) {
-            totalBacklog += groupLag(admin, parent.brokerAddr, group);
+            for (String brokerAddr : parent.groupBrokers.getOrDefault(group, Set.of(parent.firstBrokerAddr))) {
+                totalBacklog += groupLag(admin, brokerAddr, group);
+            }
             for (Connection connection : consumerConnections(admin, group)) {
                 if (sessionBudget-- <= 0) {
                     log.warn("LiteTopic session scan for {} truncated at {} sessions",
@@ -511,11 +522,17 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
                 }
                 currentTopics += Math.max(info.getCurrentLmqNum(), 0);
                 maxTopics += Math.max(info.getMaxLmqNum(), 0);
-                currentSessions += Math.max(info.getLiteSubscriptionCount(), 0);
                 Properties brokerConfig = brokerConfig(admin, master);
-                if (brokerConfig != null) {
-                    maxSessions += parsePositiveLong(brokerConfig.getProperty("maxLiteSubscriptionCount"));
+                if (brokerConfig == null) {
+                    // The session cap lives in the broker config. Adding this master's current
+                    // sessions without its cap would build the ratio out of two different master
+                    // sets - the exact mix the info==null skip above already avoids.
+                    log.warn("Skipping {} session counts in the LiteTopic quota: broker config is unreadable",
+                            master);
+                    continue;
                 }
+                currentSessions += Math.max(info.getLiteSubscriptionCount(), 0);
+                maxSessions += parsePositiveLong(brokerConfig.getProperty("maxLiteSubscriptionCount"));
             }
 
             LiteTopicQuota quota = new LiteTopicQuota();
@@ -572,8 +589,15 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
                 continue;
             }
             String master = brokerData.getBrokerAddrs().get(MixAll.MASTER_ID);
-            if (master == null) {
-                master = brokerData.getBrokerAddrs().values().iterator().next();
+            if (master == null || master.isBlank()) {
+                // Same master-preference fallback the cluster views apply: the lowest surviving
+                // broker id, so the lite reads hit a deterministic address instead of whichever
+                // entry the address map happens to iterate first.
+                master = brokerData.getBrokerAddrs().entrySet().stream()
+                        .filter(entry -> StringUtils.hasText(entry.getValue()))
+                        .min(Map.Entry.comparingByKey())
+                        .map(Map.Entry::getValue)
+                        .orElse(null);
             }
             if (master != null) {
                 masters.add(master);
@@ -650,12 +674,17 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
         try {
             GetLiteGroupInfoResponseBody body = admin.getLiteGroupInfo(brokerAddr, group, null, 1);
             if (body == null) {
+                // The broker reported this group binding but holds no backlog row: empty backlog.
                 return 0;
             }
             return Math.max(body.getTotalLagCount(), 0);
         } catch (Exception failure) {
-            log.debug("Failed to read lite backlog for group {} on {}: {}", group, brokerAddr, failure.getMessage());
-            return 0;
+            restoreInterrupt(failure);
+            // The brokers read here are the ones that reported the group binding, so a failed
+            // read is not an empty backlog: fabricating 0 renders "fully consumed" in the
+            // totalBacklog column, the same lie sessionGroupLag refuses to tell for sessions.
+            throw new BusinessException(502, "Failed to read LiteTopic backlog for group " + group
+                    + " on " + brokerAddr + ": " + failure.getMessage());
         }
     }
 
@@ -714,19 +743,28 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
     /** One parent topic observed across broker masters, with its TTL and bound consumer groups. */
     private static final class ParentTopicAccumulator {
         private final String parentTopic;
-        private String brokerAddr;
+        private final String firstBrokerAddr;
+        private final Set<String> reportingMasters = new LinkedHashSet<>();
         private final Set<String> groups = new LinkedHashSet<>();
+        private final Map<String, Set<String>> groupBrokers = new LinkedHashMap<>();
         private int ttlMinutes = -1;
 
         private ParentTopicAccumulator(String parentTopic, String brokerAddr) {
             this.parentTopic = parentTopic;
-            this.brokerAddr = brokerAddr;
+            this.firstBrokerAddr = brokerAddr;
         }
 
         private void merge(String brokerAddr, Integer ttlMinutes) {
-            this.brokerAddr = brokerAddr;
+            reportingMasters.add(brokerAddr);
             if (ttlMinutes != null && ttlMinutes > this.ttlMinutes) {
                 this.ttlMinutes = ttlMinutes;
+            }
+        }
+
+        private void recordGroups(String brokerAddr, Set<String> reported) {
+            groups.addAll(reported);
+            for (String group : reported) {
+                groupBrokers.computeIfAbsent(group, key -> new LinkedHashSet<>()).add(brokerAddr);
             }
         }
     }
@@ -735,3 +773,4 @@ public class RocketMQLiteTopicProvider implements LiteTopicProvider {
     private record LocatedClient(String master, GetLiteClientInfoResponseBody body) {
     }
 }
+

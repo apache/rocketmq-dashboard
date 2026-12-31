@@ -25,7 +25,7 @@ from dotenv import load_dotenv
 E2E_DIR = os.getenv(
     "E2E_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..",
-                 "..", "..", "project", "rocketmq-studio-docs", "e2e-tests"),
+                 "e2e-tests"),
 )
 load_dotenv(os.path.join(E2E_DIR, ".env"))
 

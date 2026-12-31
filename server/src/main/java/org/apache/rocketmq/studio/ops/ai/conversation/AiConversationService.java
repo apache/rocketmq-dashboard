@@ -172,7 +172,11 @@ public class AiConversationService implements ApplicationRunner {
         conversation.setTitle(DEFAULT_TITLE);
         conversation.setOwner(StringUtils.hasText(owner) ? owner.trim() : "system");
         conversation.setEngine(config == null ? "" : config.normalizeEngine());
-        conversation.setModel(config == null || config.getModel() == null ? "" : config.getModel().trim());
+        String model = config == null || config.getModel() == null ? "" : config.getModel().trim();
+        // The row stores the id verbatim in VARCHAR(128); a longer configured value must not reach
+        // the insert, where MySQL would reject the row and the request would end as a 500.
+        LlmConfigService.requireStorableModel(model);
+        conversation.setModel(model);
         conversation.setMode(normalizeMode(mode));
         conversation.setInstanceId(StringUtils.hasText(instanceId) ? instanceId.trim() : null);
         conversation.setLastSeq(0);
@@ -320,11 +324,7 @@ public class AiConversationService implements ApplicationRunner {
                 runsReferencedBy(conversation.getId(), items));
     }
 
-    /**
-     * The run rows the page references, in first-appearance order. A conversation accumulates at
-     * most one run per turn, so filtering the conversation's full run list is cheaper than a
-     * per-page {@code WHERE id IN (...)} and keeps the repository port minimal.
-     */
+    /** The run rows referenced by this page, without loading the conversation's entire history. */
     private List<RmqAiRun> runsReferencedBy(Long conversationId, List<TimelineItem> items) {
         if (items.isEmpty()) {
             return List.of();
@@ -333,13 +333,7 @@ public class AiConversationService implements ApplicationRunner {
         for (TimelineItem item : items) {
             referenced.add(item.runId());
         }
-        List<RmqAiRun> runs = new ArrayList<>();
-        for (RmqAiRun run : runRepository.findByConversationId(conversationId)) {
-            if (referenced.contains(run.getId())) {
-                runs.add(run);
-            }
-        }
-        return runs;
+        return runRepository.findByConversationIdAndIds(conversationId, referenced);
     }
 
     /**
@@ -489,11 +483,8 @@ public class AiConversationService implements ApplicationRunner {
             }
             List<Long> purgable = skipConversationsWithARunInFlight(ids);
             if (purgable.isEmpty()) {
-                // The whole page is mid-run, so nothing was deleted and the next query returns this
-                // same page: no cursor here, and the loop stays bounded by maxBatches. This is only
-                // reachable while a run is genuinely live — reapOrphanedRuns() has already turned
-                // every ownerless non-terminal run into FAILED/ORPHANED earlier in the same pass — so
-                // what is left finishes on its own and a later pass purges it.
+                // A run may have started after the candidate query excluded busy conversations.
+                // Recheck before deleting; the next query skips these now-busy rows in SQL.
                 continue;
             }
             int deleted = deleteCascade(purgable);

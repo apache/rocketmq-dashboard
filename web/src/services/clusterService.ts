@@ -48,8 +48,6 @@ function copyCluster(cluster: ClusterInfo): ClusterInfo {
     proxies: cluster.proxies.map((proxy) => ({ ...proxy })),
     nameServers: cluster.nameServers.map((nameServer) => ({ ...nameServer })),
     config: { ...cluster.config },
-    topicCount: cluster.topicCount,
-    groupCount: cluster.groupCount,
     tpsHistory: [...cluster.tpsHistory],
   };
 }
@@ -98,6 +96,12 @@ export async function deleteNameserverRegistry(id: number): Promise<void> {
 export async function testClusterConnection(namesrvAddr: string): Promise<ClusterProbeResult> {
   if (isMockMode()) {
     const trimmed = namesrvAddr.trim();
+    // TestConnectionDTO declares @NotBlank namesrvAddr, so the endpoint refuses a blank address with
+    // 400 "namesrvAddr is required". The connect form's required rule accepts a whitespace-only
+    // value, so the mock must reject it here - connectionsService already does the same check.
+    if (!trimmed) {
+      throw new Error('namesrvAddr is required');
+    }
     const cluster = clusters[0];
     const brokerNames = cluster ? cluster.brokers.map((broker) => broker.name) : [];
     return {
@@ -122,6 +126,37 @@ export async function getCluster(id: string, instanceId?: string): Promise<Clust
   return clusterApi.getCluster(id, instanceId);
 }
 
+/**
+ * The comparison scope of a NameServer drift result. NameServerConfigDiffService loads its compared
+ * keys from server/src/main/resources/cluster/nameserver-safe-config-keys.yml and returns them as
+ * comparedKeys; the drift panel then renders them as chips, so a mock list that names a key the
+ * service never compares - or omits the ones it does - advertises a comparison the product does not
+ * perform. Keep this list identical to that resource (clusterService.test.ts pins the two together).
+ */
+function nameserverComparedKeys(): string[] {
+  return [
+    'listenPort',
+    'serverWorkerThreads',
+    'serverCallbackExecutorThreads',
+    'serverSelectorThreads',
+    'serverOnewaySemaphoreValue',
+    'serverAsyncSemaphoreValue',
+    'serverChannelMaxIdleTimeSeconds',
+    'serverSocketSndBufSize',
+    'serverSocketRcvBufSize',
+    'serverPooledByteBufAllocatorEnable',
+    'useEpollNativeSelector',
+    'orderMessageEnable',
+    'returnOrderTopicConfigToBroker',
+    'enableControllerInNamesrv',
+    'enableUncleanMasterElection',
+    'notifyMinBrokerIdChanged',
+    'supportActingMaster',
+    'scanNotActiveBrokerInterval',
+    'unRegisterBrokerQueueCapacity',
+  ];
+}
+
 export async function getNameServerConfigDiff(
   clusterId: string,
   instanceId?: string,
@@ -142,7 +177,7 @@ export async function getNameServerConfigDiff(
     driftDetected,
     nodeCount: nodes.length,
     reachableNodeCount: reachableAddresses.length,
-    comparedKeys: ['listenPort', 'serverWorkerThreads', 'clientRequestThreadPoolNums'],
+    comparedKeys: nameserverComparedKeys(),
     nodes,
     differences: driftDetected
       ? [

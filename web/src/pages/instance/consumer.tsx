@@ -689,9 +689,12 @@ const ConsumerPageContent = ({
           : current,
       );
       message.success('消费组配置已保存');
-    } catch {
-      if (requestId === settingsRequestIdRef.current) {
-        message.error('保存消费组配置失败，请稍后重试');
+    } catch (error) {
+      // 拦截器已弹过的业务错误不重复弹；mock 等未经拦截器的路径显示具体消息
+      const notified = (error as { notified?: boolean } | null)?.notified;
+      if (requestId === settingsRequestIdRef.current && !notified) {
+        const detail = error instanceof Error && error.message ? error.message : '';
+        message.error(detail || '保存消费组配置失败，请稍后重试');
       }
     } finally {
       if (requestId === settingsRequestIdRef.current) setSettingsSubmitting(false);
@@ -2444,6 +2447,13 @@ const ConsumerPageContent = ({
               pagination={false}
               size="small"
             />
+          ) : stackError !== null ? (
+            <Alert
+              type="error"
+              showIcon
+              message={t('consumer.stackCaptureFailed')}
+              description={stackError || t('consumer.stackCaptureRetry')}
+            />
           ) : selectedStack && selectedStack.threads.length > 0 ? (
             selectedStack.threads.map((thread) => (
               <Card
@@ -2478,19 +2488,8 @@ const ConsumerPageContent = ({
             <Alert
               type="info"
               showIcon
-              message="暂不支持采集该客户端的线程栈"
-              description={
-                <>
-                  <div>
-                    经 Proxy 接入的客户端（gRPC、经 Proxy 的 Remoting）只在 Proxy 侧保持连接，Broker
-                    看不到它们；而 Proxy 目前未开放线程栈采集接口，因此这类客户端暂时无法采集。 直连
-                    Broker 的客户端可正常查看。
-                  </div>
-                  {stackError && (
-                    <div style={{ marginTop: 8, color: 'rgba(0,0,0,0.45)' }}>{stackError}</div>
-                  )}
-                </>
-              }
+              message={t('consumer.stackEmpty')}
+              description={t('consumer.stackEmptyHint')}
             />
           )}
         </Space>

@@ -235,6 +235,9 @@ const AlertsPageContent = ({ domain = 'CLUSTER', embedded = false }: AlertsPageP
   const [enabledFilter, setEnabledFilter] = useState<boolean | undefined>();
   const [rulesVersion, setRulesVersion] = useState(0);
   const [runtime, setRuntime] = useState<AlertRuleRuntime[]>([]);
+  // A runtime read that failed says nothing about the rules: the column must not claim their
+  // state was never collected, and the previous values would be just as misleading.
+  const [runtimeFailed, setRuntimeFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [modalVisible, setModalVisible] = useState(false);
   const [editingRule, setEditingRule] = useState<AlertRule | null>(null);
@@ -261,6 +264,8 @@ const AlertsPageContent = ({ domain = 'CLUSTER', embedded = false }: AlertsPageP
   const [selectedInstanceId, setSelectedInstanceId] = useState<string>();
   const [metricLoading, setMetricLoading] = useState(false);
   const [instances, setInstances] = useState<Instance[]>([]);
+  const [instancesLoadFailed, setInstancesLoadFailed] = useState(false);
+  const [instancesReloadNonce, setInstancesReloadNonce] = useState(0);
   const [transferringRules, setTransferringRules] = useState(false);
   const metricRequestVersion = useRef(0);
   const testRequestVersion = useRef(0);
@@ -451,8 +456,16 @@ const AlertsPageContent = ({ domain = 'CLUSTER', embedded = false }: AlertsPageP
         if (!cancelled) setLoading(false);
       });
     void listAlertRuleRuntime(domain)
-      .then(setRuntime)
-      .catch(() => undefined);
+      .then((next) => {
+        if (cancelled) return;
+        setRuntime(next);
+        setRuntimeFailed(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setRuntime([]);
+        setRuntimeFailed(true);
+      });
 
     return () => {
       cancelled = true;
@@ -461,9 +474,16 @@ const AlertsPageContent = ({ domain = 'CLUSTER', embedded = false }: AlertsPageP
 
   useEffect(() => {
     void listInstances()
-      .then(setInstances)
-      .catch(() => message.error(t('alerts.instanceLoadFailed')));
-  }, []);
+      .then((nextInstances) => {
+        setInstances(nextInstances);
+        setInstancesLoadFailed(false);
+      })
+      .catch(() => {
+        // A transient toast left the picker looking like a deployment without instances once it
+        // faded: the failure is now state, and the retry re-runs this load.
+        setInstancesLoadFailed(true);
+      });
+  }, [instancesReloadNonce]);
 
   const enabledCount = rules.filter((r) => r.enabled).length;
   const selectedCount = selectedRuleIds.length;
@@ -514,10 +534,21 @@ const AlertsPageContent = ({ domain = 'CLUSTER', embedded = false }: AlertsPageP
     if (!file) return;
     setTransferringRules(true);
     try {
-      const transfer = JSON.parse(await file.text()) as AlertRuleTransfer;
-      if (transfer.version !== 1 || transfer.domain !== domain || !Array.isArray(transfer.rules)) {
+      const parsed = JSON.parse(await file.text()) as AlertRuleTransfer;
+      if (parsed.version !== 1 || parsed.domain !== domain || !Array.isArray(parsed.rules)) {
         throw new Error('invalid transfer document');
       }
+      // A rule exported from a store that still holds a pre-canonical duration keeps that label in
+      // the file, and the server validates the uploaded document as a whole: one legacy label turns
+      // the entire import into a 400. The editor maps the same labels when it opens such a rule, so
+      // the upload maps them here too instead of refusing the file the console itself wrote.
+      const transfer: AlertRuleTransfer = {
+        ...parsed,
+        rules: parsed.rules.map((rule) => ({
+          ...rule,
+          duration: normalizeDuration(rule.duration),
+        })),
+      };
       const imported = await importAlertRulesTransfer(transfer, domain);
       setPage(1);
       refreshRules();
@@ -818,7 +849,17 @@ const AlertsPageContent = ({ domain = 'CLUSTER', embedded = false }: AlertsPageP
       render: (_, record) => {
         const states = runtime.filter((state) => state.ruleId === record.id);
         if (!states.length)
-          return <span style={{ color: '#999' }}>{t('alerts.notCollected')}</span>;
+          return runtimeFailed ? (
+            <span
+              style={{ color: '#999' }}
+              title={t('alerts.runtimeLoadFailed')}
+              aria-label={t('alerts.runtimeLoadFailed')}
+            >
+              -
+            </span>
+          ) : (
+            <span style={{ color: '#999' }}>{t('alerts.notCollected')}</span>
+          );
         const firing = states.filter((state) => state.status === 'FIRING').length;
         const pending = states.filter((state) => state.status === 'PENDING').length;
         return (
@@ -1232,6 +1273,7 @@ const AlertsPageContent = ({ domain = 'CLUSTER', embedded = false }: AlertsPageP
             >
               <Select
                 placeholder={t('alerts.instanceRequired')}
+                status={instancesLoadFailed ? 'error' : undefined}
                 options={instances.map((instance) => ({
                   value: instance.name,
                   label: `${instance.name}${instance.vendor && instance.vendor !== 'APACHE' ? ` (${instance.vendor})` : ''}`,
@@ -1243,6 +1285,21 @@ const AlertsPageContent = ({ domain = 'CLUSTER', embedded = false }: AlertsPageP
                 }}
               />
             </Form.Item>
+            {instancesLoadFailed && (
+              <Space size={4}>
+                <Typography.Text type="danger" style={{ fontSize: 14 }}>
+                  {t('alerts.instanceLoadFailed')}
+                </Typography.Text>
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0, height: 'auto' }}
+                  onClick={() => setInstancesReloadNonce((nonce) => nonce + 1)}
+                >
+                  {t('common.retry')}
+                </Button>
+              </Space>
+            )}
 
             <Form.Item
               name="metric"

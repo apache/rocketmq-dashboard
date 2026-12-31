@@ -679,6 +679,48 @@ class InstanceServiceTest {
     }
 
     @Test
+    void updateInstanceShouldNotPresentUnmeasuredResourceCountsAsAvailableTest() {
+        InstanceVO existing = InstanceVO.builder().name("inst-a").type(InstanceType.PROXY_CLUSTER)
+                .endpoint("namesrv:9876").build();
+        existing.setId(1L);
+        InstanceVO request = InstanceVO.builder().endpoint("namesrv:9877").build();
+        request.setId(1L);
+        when(instanceRepository.findById(1L)).thenReturn(Optional.of(existing));
+        when(instanceRepository.save(any(InstanceVO.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        InstanceVO updated = instanceService.updateInstance(request);
+
+        // Counts are not columns on the row, so this response carries whatever the read-back had and
+        // this call never measured them. docs/api-spec.md defines resourceCountsAvailable as saying
+        // whether the two numbers can be trusted, so leaving it on the default claimed a measurement
+        // that never happened.
+        assertThat(updated.isResourceCountsAvailable()).isFalse();
+    }
+
+    @Test
+    void createInstanceShouldNotPresentUnmeasuredResourceCountsAsAvailableTest() {
+        InstanceVO input = InstanceVO.builder()
+                .name("new-instance")
+                .endpoint("10.0.1.1:8080")
+                .type(InstanceType.PROXY_CLUSTER)
+                .nameserverId(1L)
+                .build();
+        when(instanceRepository.save(any(InstanceVO.class))).thenAnswer(invocation -> {
+            InstanceVO saved = invocation.getArgument(0);
+            if (saved.getId() == null) {
+                saved.setId(1L);
+            }
+            return saved;
+        });
+
+        InstanceVO created = instanceService.createInstance(input);
+
+        // Registering an instance does not count the resources of the cluster it points at, so the
+        // response must not report "0 topics, 0 consumer groups" as a measurement either.
+        assertThat(created.isResourceCountsAvailable()).isFalse();
+    }
+
+    @Test
     void createInstanceShouldBoundTheEndpointByCodePointsTest() {
         when(instanceRepository.save(any(InstanceVO.class))).thenAnswer(invocation -> invocation.getArgument(0));
         // 512 code points but 1024 UTF-16 chars. MySQL counts a varchar(512) in characters, so the
@@ -1110,6 +1152,29 @@ class InstanceServiceTest {
 
         assertThat(result.getDeleted()).isEqualTo(1);
         assertThat(result.getFailed()).containsExactly("missing: Instance not found: missing");
+    }
+
+    @Test
+    void deleteInstancesShouldRejectABatchAboveTheBatchLimitTest() {
+        List<String> ids = java.util.stream.IntStream.rangeClosed(1, 101)
+                .mapToObj(index -> "inst-" + index).toList();
+
+        assertThatThrownBy(() -> instanceService.deleteInstances(ids))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("At most 100 instances are allowed per batch");
+    }
+
+    @Test
+    void deleteInstancesShouldAcceptABatchAtTheBatchLimitTest() {
+        when(instanceRepository.findByIdentifier(anyString())).thenReturn(Optional.empty());
+        ReflectionTestUtils.setField(instanceService, "self", instanceService);
+        List<String> ids = java.util.stream.IntStream.rangeClosed(1, 100)
+                .mapToObj(index -> "inst-" + index).toList();
+
+        BatchDeleteResultVO result = instanceService.deleteInstances(ids);
+
+        assertThat(result.getDeleted()).isZero();
+        assertThat(result.getFailed()).hasSize(100);
     }
 
     @Test
@@ -1716,7 +1781,9 @@ class InstanceServiceTest {
         verify(catalog).listCloudInstances(1L, "cn-broken", null);
         verify(catalog).listCloudInstances(1L, "cn-working", null);
         verify(catalog).getCloudInstance(1L, "cn-working", "rmq-working");
-        verify(operationAuditService).record(eq("IMPORT_CLOUD_INSTANCES"), eq("INSTANCE"), eq("1"), eq(null),
+        // The audited resource is the credential the import read: the timeline drawer looks rows up
+        // by (resourceType, resourceName), so "INSTANCE" + this id misattributed the operation.
+        verify(operationAuditService).record(eq("IMPORT_CLOUD_INSTANCES"), eq("CLOUD_CREDENTIAL"), eq("1"), eq(null),
                 argThat(detail -> detail.contains("imported=1") && detail.contains("failed=1")),
                 eq("PARTIAL"), eq(null));
     }
@@ -1732,7 +1799,9 @@ class InstanceServiceTest {
         assertThat(result.getFailedCount()).isEqualTo(1);
         assertThat(result.getFailed()).containsExactly("regions: invalid credential");
 
-        verify(operationAuditService).record(eq("IMPORT_CLOUD_INSTANCES"), eq("INSTANCE"), eq("1"), eq(null),
+        // The audited resource is the credential the import read: the timeline drawer looks rows up
+        // by (resourceType, resourceName), so "INSTANCE" + this id misattributed the operation.
+        verify(operationAuditService).record(eq("IMPORT_CLOUD_INSTANCES"), eq("CLOUD_CREDENTIAL"), eq("1"), eq(null),
                 argThat(detail -> detail.contains("imported=0") && detail.contains("failed=1")),
                 eq("FAILED"), eq(null));
     }

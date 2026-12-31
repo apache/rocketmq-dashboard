@@ -39,6 +39,9 @@ Studio 自己不再实现工具调用循环，也不把工具直接塞进 JVM �
 所以准确的描述是：`rmqctl` 是一个**带签名、绑定实例、带风险闸门的 MCP 传输壳**，Studio 托管的
 Agent 只是它的第一个客户。环路里最后一跳又回到了 Studio 自己。
 
+独立 CLI 的默认变更摘要保留 `plan` / `result` 中的 JSON 数字，
+例如 offset 重置预览中超过 `2^53` 的队列位置，避免检查变更状态时的再次解码造成舍入。
+
 ### 这个形状真实买到了什么
 
 1. **工具路径唯一。** 同一套能力面、身份模型、风险闸门与审计链路，同时服务于：Studio 托管的
@@ -97,6 +100,10 @@ stdio 桥最多转发 64 个在途调用；满载时暂停读取后续输入，�
 | **`--config` 必需、yaml 必须 0600** | 容器内无 `~/.rmqctl/config.yaml`，省略 `--config` 得到 `no current context is selected`；更宽的权限被 `permissions_unix.go` 拒绝 | rmqctl 起不来 |
 | **mcp.json 不需要 `env` 块** | 在 claude 进程环境里导出的变量被 rmqctl 子进程继承（MCP stdio server 继承 agent 环境） | 少写一处配置；但 yaml 里的 `env:NAME` 引用名必须与实际导出的变量名一致 |
 | **`--strict-mcp-config` 必需** | — | 否则 claude 还会加载 `~/.claude.json` 与 user scope 的 MCP server，在容器里是不可控暴露面 |
+
+Unix 配置权限：配置文件权限不得宽于 `0600`；其直接父目录不得允许组或其他用户写入。新目录以 `0700` 创建，已有 `0750` / `0755` 目录可用于读取和写入，CLI 不修改已有目录权限。Windows 保留用户配置目录继承的 ACL 策略。
+
+Unix config permissions: files must be no wider than `0600`; the immediate parent directory must not be group- or other-writable. New directories are created as `0700`. Existing `0750` / `0755` directories support both reads and writes without having their modes changed. Windows retains its inherited user-profile ACL policy.
 
 delta 实测分布（run1 + run2）：`thinking_delta` 67、`text_delta` 80、`input_json_delta` 10、
 `signature_delta` 4。`signature_delta` 是密码学签名，**永不渲染、永不落库**。`thinking_delta` 的存在

@@ -65,8 +65,21 @@ class TopicControllerTest extends WebMvcAuthTestSupport {
     @MockitoBean
     private org.apache.rocketmq.studio.instance.InstanceService instanceService;
 
+    @MockitoBean
+    private TopicProperties topicProperties;
+
     @Autowired
     private ObjectMapper objectMapper;
+
+    @Test
+    void topicFeaturesShouldExposeTheMixedTypeSwitch() throws Exception {
+        when(topicProperties.isMixedTypeEnabled()).thenReturn(true);
+
+        mockMvc.perform(get("/api/topics/features"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.mixedTypeEnabled").value(true));
+    }
 
     @Test
     void listTopicsShouldReturnTopics() throws Exception {
@@ -155,7 +168,7 @@ class TopicControllerTest extends WebMvcAuthTestSupport {
 
     @Test
     void exportTopicsShouldPassFiltersAndSelectedNames() throws Exception {
-        when(metadataService.exportTopics("instance-a", "FIFO", "orders", List.of("topic-a", "topic-b")))
+        when(metadataService.exportTopics("instance-a", null, "FIFO", "orders", List.of("topic-a", "topic-b")))
                 .thenReturn("\"Name\"\n\"topic-a\"");
 
         mockMvc.perform(get("/api/topics/export")
@@ -166,7 +179,26 @@ class TopicControllerTest extends WebMvcAuthTestSupport {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data").value("\"Name\"\n\"topic-a\""));
 
-        verify(metadataService).exportTopics("instance-a", "FIFO", "orders", List.of("topic-a", "topic-b"));
+        verify(metadataService).exportTopics("instance-a", null, "FIFO", "orders", List.of("topic-a", "topic-b"));
+    }
+
+    @Test
+    void topicExportShouldHonorClusterFilter() throws Exception {
+        when(metadataService.exportTopics("instance-a", "cluster-a", "FIFO", "orders",
+                List.of("topic-a", "topic-b")))
+                .thenReturn("\"Name\"\n\"topic-a\"");
+
+        mockMvc.perform(get("/api/topics/export")
+                        .param("instanceId", "instance-a")
+                        .param("clusterId", "cluster-a")
+                        .param("type", "FIFO")
+                        .param("search", "orders")
+                        .param("names", "topic-a,topic-b"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").value("\"Name\"\n\"topic-a\""));
+
+        verify(metadataService).exportTopics("instance-a", "cluster-a", "FIFO", "orders",
+                List.of("topic-a", "topic-b"));
     }
 
     @Test

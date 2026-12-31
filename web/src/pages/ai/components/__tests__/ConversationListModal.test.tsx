@@ -195,6 +195,62 @@ describe('ConversationListModal', () => {
     await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(7, { archived: false }));
   });
 
+  it('refreshesTheCurrentScopeWhenAnEarlierArchiveCompletesTest', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 });
+    let archived = false;
+    let finishArchive!: (value: Awaited<ReturnType<typeof updateConversation>>) => void;
+    const pendingArchive = new Promise<Awaited<ReturnType<typeof updateConversation>>>(
+      (resolve) => {
+        finishArchive = resolve;
+      },
+    );
+    updateMock.mockReturnValue(pendingArchive);
+    listMock.mockImplementation(async (query) => {
+      const items = query?.archived
+        ? [conversation(9, '此前归档会话'), ...(archived ? [conversation(7, '正在归档会话')] : [])]
+        : [
+            conversation(8, '仍在活动列表'),
+            ...(!archived ? [conversation(7, '正在归档会话')] : []),
+          ];
+      return page(items, items.length, 1);
+    });
+    renderModal();
+    await screen.findByText('正在归档会话');
+    await user.click(screen.getByTestId('ai-conversation-row-archive-7'));
+    await waitFor(() => expect(updateConversation).toHaveBeenCalledWith(7, { archived: true }));
+
+    // The scope remains usable while the real archive request is pending.
+    await user.click(screen.getByText('已归档'));
+    await screen.findByText('此前归档会话');
+    expect(screen.queryByText('仍在活动列表')).not.toBeInTheDocument();
+    const callsBeforeCompletion = listMock.mock.calls.length;
+    await act(async () => {
+      archived = true;
+      finishArchive({
+        id: 7,
+        title: '正在归档会话',
+        owner: 'test-operator',
+        engine: 'claude-code',
+        model: 'claude-sonnet-4-5',
+        mode: 'chat',
+        instanceId: 'open-source-local',
+        runtimeSessionId: null,
+        lastSeq: 2,
+        archived: true,
+        createdAt: '2026-09-20T02:11:00',
+        updatedAt: '2026-09-20T02:12:31',
+      });
+    });
+    await waitFor(() => expect(listMock.mock.calls.length).toBeGreaterThan(callsBeforeCompletion));
+    expect(await screen.findByText('此前归档会话')).toBeInTheDocument();
+    expect(screen.queryByText('仍在活动列表')).not.toBeInTheDocument();
+    expect(listMock).toHaveBeenLastCalledWith(expect.objectContaining({ archived: true, page: 1 }));
+    expect(screen.getByTestId('ai-conversation-row-archive-7')).toHaveAttribute(
+      'aria-label',
+      '取消归档 正在归档会话',
+    );
+  });
+
   it('doesNotQueryWhileClosedTest', async () => {
     renderModal({ open: false });
 
@@ -487,6 +543,51 @@ describe('ConversationListModal', () => {
     );
   });
 
+  it.each(['archive', 'search', 'page'] as const)(
+    'keepsTheCurrentQueryWhenAnEarlierPageDeletionFinishesTest (%s)',
+    async (change) => {
+      const user = userEvent.setup({ pointerEventsCheck: 0 });
+      listMock.mockImplementation(async (query) => {
+        const id = (query?.page ?? 1) + (query?.archived ? 100 : 0) + (query?.search ? 200 : 0);
+        return page([conversation(id, `conversation-${id}`)], 45, query?.page ?? 1);
+      });
+      let finish!: () => void;
+      deleteMock.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      renderModal();
+      await screen.findByText('conversation-1');
+      await user.click(document.querySelector<HTMLElement>('li[title="3"]')!);
+      await screen.findByText('conversation-3');
+      await user.click(screen.getByTestId('ai-conversation-page-delete'));
+      await confirmDelete(user);
+      await waitFor(() => expect(deleteMock).toHaveBeenCalledWith(3));
+      if (change === 'archive') await user.click(screen.getByText('已归档'));
+      else if (change === 'page')
+        await user.click(document.querySelector<HTMLElement>('li[title="1"]')!);
+      else {
+        const search = screen.getByPlaceholderText('搜索会话标题');
+        await user.type(search, 'needle{Enter}');
+      }
+      const visibleId = change === 'archive' ? 101 : change === 'search' ? 201 : 1;
+      await screen.findByText(`conversation-${visibleId}`);
+      await act(async () => {
+        finish();
+      });
+      await screen.findByText('已删除 1 条会话');
+      expect(screen.getByText(`conversation-${visibleId}`)).toBeInTheDocument();
+      expect(listMock).toHaveBeenLastCalledWith({
+        page: 1,
+        size: 15,
+        archived: change === 'archive',
+        search: change === 'search' ? 'needle' : undefined,
+      });
+    },
+  );
+
   it('deletesEveryConversationOnThePageTest', async () => {
     const user = userEvent.setup();
     listMock
@@ -598,12 +699,15 @@ describe('ConversationListModal', () => {
 
   it('stepsBackAPageWhenTheDeleteEmptiesItTest', async () => {
     const user = userEvent.setup();
+    let deleted = false;
     listMock.mockImplementation(async (params) =>
       params?.page === 2
-        ? page([conversation(21, '会话二十一')], 21, 2)
-        : page([conversation(1, '会话一')], 21, 1),
+        ? page(deleted ? [] : [conversation(21, '会话二十一')], deleted ? 15 : 16, 2)
+        : page([conversation(1, '会话一')], deleted ? 15 : 16, 1),
     );
-    deleteMock.mockResolvedValue(undefined);
+    deleteMock.mockImplementation(async () => {
+      deleted = true;
+    });
     renderModal();
     await screen.findByText('会话一');
 
