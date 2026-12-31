@@ -34,6 +34,8 @@ export const FALLBACK_MODELS: Record<string, string[]> = {
    * re-selected, so a shorter copy hid five of the twelve models the gateway serves.
    */
   tongyi: [
+    'qwen4-max',
+    'qwen4-plus',
     'qwen3.8-max',
     'qwen3.7-max',
     'qwen3.7-plus',

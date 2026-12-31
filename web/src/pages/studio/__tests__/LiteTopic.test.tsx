@@ -16,8 +16,9 @@
  */
 
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { App } from 'antd';
 import { LangProvider } from '../../../i18n/LangContext';
 import type { LiteTopicItem, LiteTopicQuota } from '../../../api/liteTopic';
@@ -34,6 +35,10 @@ const apiMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../../api/liteTopic', () => apiMocks);
+
+const topicServiceMocks = vi.hoisted(() => ({ deleteTopic: vi.fn() }));
+
+vi.mock('../../../services/topicService', () => topicServiceMocks);
 
 const instanceApiMocks = vi.hoisted(() => ({ listInstances: vi.fn() }));
 
@@ -75,7 +80,12 @@ const renderPage = () =>
   render(
     <App>
       <LangProvider>
-        <LiteTopic />
+        <MemoryRouter initialEntries={['/studio/lite-topic']}>
+          <Routes>
+            <Route path="/studio/lite-topic" element={<LiteTopic />} />
+            <Route path="/instance/topic" element={<div>topic-create-page</div>} />
+          </Routes>
+        </MemoryRouter>
       </LangProvider>
     </App>,
   );
@@ -92,7 +102,10 @@ const createDeferred = <T,>() => {
 
 describe('LiteTopic time formatting', () => {
   it('preserves epoch timestamps and rejects invalid provider values', () => {
-    expect(formatTime(0)).toBe(new Date(0).toLocaleString());
+    // Epoch instants render as a stable `YYYY-MM-DD HH:mm:ss` in the viewer's zone, never the
+    // locale-dependent Date.toLocaleString string.
+    expect(formatTime(0)).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+    expect(formatTime(0)).not.toBe(new Date(0).toLocaleString());
     expect(formatTime(Number.POSITIVE_INFINITY)).toBe('-');
     expect(formatTime(Number.MAX_VALUE)).toBe('-');
   });
@@ -116,7 +129,7 @@ const selectNamespace = async (name: string) => {
 describe('LiteTopic Page', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    apiMocks.queryLiteTopicCapability.mockResolvedValue({ supported: true });
+    apiMocks.queryLiteTopicCapability.mockReset().mockResolvedValue({ supported: true });
     apiMocks.queryLiteTopicQuota.mockResolvedValue(null);
     apiMocks.queryLiteTopicList.mockResolvedValue([
       {
@@ -131,6 +144,171 @@ describe('LiteTopic Page', () => {
       consumedMessages: 0,
     });
     instanceApiMocks.listInstances.mockResolvedValue([]);
+  });
+
+  it('recoversFromATemporaryCapabilityFailureWithoutEnablingControlsDuringRetryTest', async () => {
+    const retry = createDeferred<{ supported: boolean }>();
+    apiMocks.queryLiteTopicCapability
+      .mockRejectedValueOnce(new Error('network timeout'))
+      .mockReturnValueOnce(retry.promise);
+    const user = userEvent.setup();
+    renderPage();
+    const retryButton = await screen.findByRole('button', { name: /重\s*试/ });
+    expect(
+      screen.queryByText('当前集群不支持 LiteTopic，请升级到 RocketMQ 5.x'),
+    ).not.toBeInTheDocument();
+    await user.click(retryButton);
+    await waitFor(() => expect(apiMocks.queryLiteTopicCapability).toHaveBeenCalledTimes(2));
+    expect(retryButton).toBeDisabled();
+    expect(apiMocks.queryLiteTopicList).not.toHaveBeenCalled();
+    expect(apiMocks.queryLiteTopicQuota).not.toHaveBeenCalled();
+    expect(screen.queryByText('延长 TTL')).not.toBeInTheDocument();
+    await act(async () => retry.resolve({ supported: true }));
+    expect(await screen.findByText('order-*')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /重\s*试/ })).not.toBeInTheDocument();
+    expect(apiMocks.queryLiteTopicCapability).toHaveBeenCalledTimes(2);
+  });
+
+  it('keepsARepeatedProbeFailureRetryableTest', async () => {
+    apiMocks.queryLiteTopicCapability
+      .mockRejectedValueOnce(new Error('first timeout'))
+      .mockRejectedValueOnce(new Error('second timeout'))
+      .mockResolvedValueOnce({ supported: true });
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole('button', { name: /重\s*试/ }));
+    await waitFor(() => expect(apiMocks.queryLiteTopicCapability).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole('button', { name: /重\s*试/ })).toBeEnabled());
+    expect(apiMocks.queryLiteTopicList).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: /重\s*试/ }));
+    expect(await screen.findByText('order-*')).toBeInTheDocument();
+    expect(apiMocks.queryLiteTopicCapability).toHaveBeenCalledTimes(3);
+  });
+
+  it('showsAnUnsupportedResultWhenTheRetryActuallyConfirmsNoSupportTest', async () => {
+    apiMocks.queryLiteTopicCapability
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ supported: false });
+    const user = userEvent.setup();
+    renderPage();
+    await user.click(await screen.findByRole('button', { name: /重\s*试/ }));
+    expect(
+      await screen.findByText('当前集群不支持 LiteTopic，请升级到 RocketMQ 5.x'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('无法确认当前集群是否支持 LiteTopic，请重试。'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /重\s*试/ })).not.toBeInTheDocument();
+    expect(apiMocks.queryLiteTopicList).not.toHaveBeenCalled();
+    expect(apiMocks.queryLiteTopicQuota).not.toHaveBeenCalled();
+  });
+
+  it('ignoresACapabilityRetryThatCompletesAfterUnmountTest', async () => {
+    const retry = createDeferred<{ supported: boolean }>();
+    apiMocks.queryLiteTopicCapability
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockReturnValueOnce(retry.promise);
+    const user = userEvent.setup();
+    const view = renderPage();
+    await user.click(await screen.findByRole('button', { name: /重\s*试/ }));
+    await waitFor(() => expect(apiMocks.queryLiteTopicCapability).toHaveBeenCalledTimes(2));
+    view.unmount();
+    await act(async () => retry.resolve({ supported: true }));
+    expect(apiMocks.queryLiteTopicList).not.toHaveBeenCalled();
+    expect(apiMocks.queryLiteTopicQuota).not.toHaveBeenCalled();
+  });
+
+  it('restoresTheRequestedFilterAndFullNamespaceOptionsAfterCapabilityRetryTest', async () => {
+    const firstProbe = createDeferred<{ supported: boolean }>();
+    apiMocks.queryLiteTopicCapability
+      .mockReturnValueOnce(firstProbe.promise)
+      .mockResolvedValueOnce({ supported: true });
+    apiMocks.queryLiteTopicList.mockImplementation(async (pattern?: string) =>
+      pattern === 'needle'
+        ? [{ namespace: 'Filtered', topicPattern: 'filtered-result-*' }]
+        : [
+            { namespace: 'Other', topicPattern: 'other-result-*' },
+            { namespace: 'Filtered', topicPattern: 'filtered-result-*' },
+          ],
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(screen.getByPlaceholderText('按 Topic 模式筛选...'), 'needle');
+    await user.click(screen.getByRole('button', { name: /搜索/ }));
+    await screen.findByText('filtered-result-*');
+    await act(async () => firstProbe.reject(new Error('late probe failure')));
+    await user.click(await screen.findByRole('button', { name: /重\s*试/ }));
+    await screen.findByText('filtered-result-*');
+    expect(screen.getByPlaceholderText('按 Topic 模式筛选...')).toHaveValue('needle');
+    expect(screen.queryByText('other-result-*')).not.toBeInTheDocument();
+    expect(
+      apiMocks.queryLiteTopicList.mock.calls.filter(([pattern]) => pattern === 'needle'),
+    ).toHaveLength(2);
+    await user.click(screen.getAllByRole('combobox')[0]);
+    expect(
+      await screen.findByText('Other', { selector: '.ant-select-item-option-content' }),
+    ).toBeInTheDocument();
+  });
+
+  it('explainsTheCapabilityFailureInEnglishTest', async () => {
+    localStorage.setItem('rocketmq-studio-language', 'en');
+    apiMocks.queryLiteTopicCapability.mockRejectedValueOnce(new Error('timeout'));
+    try {
+      renderPage();
+      expect(
+        await screen.findByText(
+          'Could not check whether the current cluster supports LiteTopic. Please retry.',
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    } finally {
+      localStorage.removeItem('rocketmq-studio-language');
+    }
+  });
+
+  it('sorts a pattern whose TTL and last-active value are unset after the measurable ones', async () => {
+    apiMocks.queryLiteTopicList.mockResolvedValue([
+      {
+        namespace: 'default',
+        topicPattern: 'aaa-unmeasured-*',
+        // The provider leaves these unset when the broker reports no TTL attribute and no session
+        // ever reported an access; both cells render '-'.
+        sessionIds: [],
+      },
+      {
+        namespace: 'default',
+        topicPattern: 'zzz-measured-*',
+        averageTTL: 3_600_000,
+        lastActiveTime: Date.UTC(2026, 7, 20, 10, 0, 0),
+        sessionIds: ['session-1'],
+      },
+    ] as LiteTopicItem[]);
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText('zzz-measured-*');
+    const rowOrder = () => screen.getAllByRole('row').map((row) => row.textContent ?? '');
+    const indexOf = (pattern: string) => rowOrder().findIndex((text) => text.includes(pattern));
+
+    // Ascending: a value the column renders as '-' must not sort as a zero TTL, which would
+    // place that pattern as if it had expired before every measurable one. The click goes
+    // through the columnheader role: with scroll.x the table keeps an aria-hidden measure row
+    // that clones each header cell, so a plain text query would match twice.
+    await user.click(screen.getByRole('columnheader', { name: '平均 TTL' }));
+    await waitFor(() =>
+      expect(indexOf('aaa-unmeasured-*')).toBeGreaterThan(indexOf('zzz-measured-*')),
+    );
+
+    // The unset value stays last in the descending direction too instead of swapping to the top.
+    await user.click(screen.getByRole('columnheader', { name: '平均 TTL' }));
+    await waitFor(() =>
+      expect(indexOf('aaa-unmeasured-*')).toBeGreaterThan(indexOf('zzz-measured-*')),
+    );
+
+    await user.click(screen.getByRole('columnheader', { name: '最后活跃' }));
+    await waitFor(() =>
+      expect(indexOf('aaa-unmeasured-*')).toBeGreaterThan(indexOf('zzz-measured-*')),
+    );
   });
 
   it('sends the owning instance id when extending TTL', async () => {
@@ -160,6 +338,46 @@ describe('LiteTopic Page', () => {
     await waitFor(() => {
       expect(apiMocks.extendLiteTopicTTL).toHaveBeenCalledWith('apache-main', 'order-*', 7200);
     });
+  });
+
+  it('ignores an old instance lookup after the TTL dialog is reopened', async () => {
+    const first = createDeferred<Instance[]>();
+    const second = createDeferred<Instance[]>();
+    instanceApiMocks.listInstances
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const user = userEvent.setup();
+    renderPage();
+
+    const open = await screen.findByText('延长 TTL');
+    await user.click(open);
+    await waitFor(() => expect(instanceApiMocks.listInstances).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole('button', { name: /取\s*消/ }));
+    await user.click(open);
+    await waitFor(() => expect(instanceApiMocks.listInstances).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      first.resolve([{ id: 1, name: 'previous-owner', vendor: 'APACHE' } as Instance]);
+    });
+    expect(document.querySelector('.ant-modal .ant-select-selection-item')).toBeNull();
+
+    await act(async () => {
+      second.resolve([{ id: 2, name: 'current-owner', vendor: 'APACHE' } as Instance]);
+    });
+    await waitFor(() =>
+      expect(document.querySelector('.ant-modal .ant-select-selection-item')?.textContent).toBe(
+        'current-owner',
+      ),
+    );
+  });
+
+  it('routes to the generic topic page to create a Lite parent', async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText('order-*');
+    await user.click(screen.getByRole('button', { name: /创建 Lite 父主题/ }));
+
+    expect(await screen.findByText('topic-create-page')).toBeInTheDocument();
   });
 
   it('returns to the first page when the local TTL filter changes', async () => {
@@ -200,12 +418,35 @@ describe('LiteTopic Page', () => {
 
     await user.click(await screen.findByText('查看会话'));
     await screen.findByText('session-1');
+    expect(document.querySelector('.ant-drawer')).toBeNull();
 
     expect(apiMocks.queryLiteTopicSession).toHaveBeenCalledWith('session-1');
     // The percentage is the load-bearing half: the panel's title came from an i18n key this change
     // deletes, so asserting on its text would pass with or without the panel. `96%` only ever came
     // from the panel's Progress, so a re-added panel turns this red.
     expect(screen.queryByText('96%')).not.toBeInTheDocument();
+  });
+
+  it('reports a failed session read instead of presenting the session as empty', async () => {
+    apiMocks.queryLiteTopicSession.mockRejectedValueOnce(new Error('offline'));
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText('order-*');
+    await user.click(await screen.findByText('查看会话'));
+    const drawer = await screen.findByRole('dialog');
+
+    // The detail never arrived, so the drawer body must not fall back to "no data" for a session
+    // that is listed.
+    await waitFor(() => expect(apiMocks.queryLiteTopicSession).toHaveBeenCalledTimes(1));
+    expect(within(drawer).queryByText('暂无数据')).not.toBeInTheDocument();
+
+    await user.click(within(drawer).getByRole('button', { name: /重\s*试/ }));
+
+    await waitFor(() => expect(apiMocks.queryLiteTopicSession).toHaveBeenCalledTimes(2));
+    // The retry mock resolves the default session, so the drawer renders its detail instead of
+    // staying on the failure state.
+    expect(await within(drawer).findByText('session-1')).toBeInTheDocument();
   });
 
   it('reports a consumed count that only covers part of the session', async () => {
@@ -559,7 +800,7 @@ describe('LiteTopic Page', () => {
     renderPage();
 
     expect(
-      await screen.findByText('当前集群不支持 LiteTopic，请升级到 RocketMQ 5.x'),
+      await screen.findByText('无法确认当前集群是否支持 LiteTopic，请重试。'),
     ).toBeInTheDocument();
     expect(apiMocks.queryLiteTopicList).not.toHaveBeenCalled();
     expect(apiMocks.queryLiteTopicQuota).not.toHaveBeenCalled();
@@ -670,5 +911,131 @@ describe('LiteTopic Page', () => {
     expect(screen.queryByText('old-*')).not.toBeInTheDocument();
     expect(screen.queryByText('90 / 100')).not.toBeInTheDocument();
     expect(await screen.findByText('获取配额信息失败')).toBeInTheDocument();
+  });
+
+  it('shows the child-session blast radius before deleting a Lite parent', async () => {
+    // Deleting the parent cascades to every child Lite session on the broker, so the
+    // confirm dialog has to show the row's counts before the parent is gone.
+    apiMocks.queryLiteTopicList.mockResolvedValue([
+      {
+        namespace: 'default',
+        topicPattern: 'order-*',
+        topicCount: 5,
+        consumerCount: 2,
+        sessionIds: ['session-1'],
+      },
+    ]);
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText('order-*');
+    await user.click(await screen.findByRole('button', { name: /删\s*除/ }));
+
+    expect(await screen.findByText(/级联删除/)).toBeInTheDocument();
+    expect(screen.getByText(/子 Lite 会话 5 个/)).toBeInTheDocument();
+    expect(screen.getByText(/绑定消费组 2 个/)).toBeInTheDocument();
+    expect(screen.getByText(/绑定消费组不会被删除/)).toBeInTheDocument();
+  });
+
+  it('refreshes the blast-radius counts when the delete dialog opens', async () => {
+    // The dialog must not trust the counts from the last list refresh - a stale pair
+    // would misstate what the cascade is about to delete. Mirror the topic page single
+    // delete: look the parent up again the moment the dialog opens.
+    apiMocks.queryLiteTopicList.mockImplementation(async (pattern?: string) => [
+      {
+        namespace: 'default',
+        topicPattern: 'order-*',
+        topicCount: pattern ? 7 : 5,
+        consumerCount: pattern ? 3 : 2,
+        sessionIds: ['session-1'],
+      },
+    ]);
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText('order-*');
+    await user.click(await screen.findByRole('button', { name: /删\s*除/ }));
+
+    expect(await screen.findByText(/子 Lite 会话 7 个/)).toBeInTheDocument();
+    expect(screen.getByText(/绑定消费组 3 个/)).toBeInTheDocument();
+    expect(screen.queryByText(/子 Lite 会话 5 个/)).not.toBeInTheDocument();
+  });
+
+  it('keeps the row counts in the delete dialog when the refresh lookup fails', async () => {
+    // A failed refresh must not block the delete or blank the blast radius: the row
+    // counts are still the best numbers available.
+    instanceApiMocks.listInstances.mockResolvedValue([
+      { id: 1, name: 'apache-main', vendor: 'APACHE' },
+    ] as unknown as Instance[]);
+    apiMocks.queryLiteTopicList.mockImplementation(async (pattern?: string) => {
+      if (pattern) throw new Error('lite list unavailable');
+      return [
+        {
+          namespace: 'default',
+          topicPattern: 'order-*',
+          topicCount: 5,
+          consumerCount: 2,
+          sessionIds: ['session-1'],
+        },
+      ];
+    });
+    topicServiceMocks.deleteTopic.mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText('order-*');
+    await user.click(await screen.findByRole('button', { name: /删\s*除/ }));
+
+    expect(await screen.findByText(/子 Lite 会话 5 个/)).toBeInTheDocument();
+    expect(screen.getByText(/绑定消费组 2 个/)).toBeInTheDocument();
+    const dialog = (await screen.findByText('删除 Lite 父主题')).closest(
+      '.ant-modal',
+    ) as HTMLElement;
+    await user.click(within(dialog).getByRole('button', { name: /删\s*除/ }));
+    await waitFor(() =>
+      expect(topicServiceMocks.deleteTopic).toHaveBeenCalledWith('order-*', 'apache-main'),
+    );
+  });
+
+  it('sends the owning instance id when deleting a Lite parent', async () => {
+    // The delete is ownership-checked against the owning instance; mirror the
+    // Extend-TTL modal: only Apache-vendor instances are candidates, and a sole
+    // candidate is auto-selected.
+    instanceApiMocks.listInstances.mockResolvedValue([
+      { id: 1, name: 'apache-main', vendor: 'APACHE' },
+      { id: 2, name: 'cloud-1', vendor: 'ALIYUN' },
+    ] as unknown as Instance[]);
+    apiMocks.queryLiteTopicList.mockResolvedValue([
+      {
+        namespace: 'default',
+        topicPattern: 'order-*',
+        topicCount: 5,
+        consumerCount: 2,
+        sessionIds: ['session-1'],
+      },
+    ]);
+    topicServiceMocks.deleteTopic.mockResolvedValue(undefined);
+    const user = userEvent.setup();
+    renderPage();
+
+    await screen.findByText('order-*');
+    await user.click(await screen.findByRole('button', { name: /删\s*除/ }));
+
+    await waitFor(() => {
+      expect(topicServiceMocks.deleteTopic).not.toHaveBeenCalled();
+      const selected = document.querySelector('.ant-modal .ant-select-selection-item');
+      expect(selected?.textContent).toBe('apache-main');
+    });
+
+    const dialog = (await screen.findByText('删除 Lite 父主题')).closest(
+      '.ant-modal',
+    ) as HTMLElement;
+    await user.click(within(dialog).getByRole('button', { name: /删\s*除/ }));
+
+    await waitFor(() => {
+      expect(topicServiceMocks.deleteTopic).toHaveBeenCalledWith('order-*', 'apache-main');
+    });
+    // The list reloads once after the parent is deleted.
+    await waitFor(() => expect(apiMocks.queryLiteTopicList.mock.calls.length).toBeGreaterThan(1));
   });
 });

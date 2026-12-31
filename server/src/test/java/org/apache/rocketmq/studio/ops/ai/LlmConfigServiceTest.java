@@ -21,6 +21,8 @@ import org.apache.rocketmq.studio.settings.GeneralSettingsVO;
 import org.apache.rocketmq.studio.settings.SettingsService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import java.util.List;
@@ -168,6 +170,67 @@ class LlmConfigServiceTest {
 
         assertThat(config.isEnabled()).isTrue();
         assertThat(config.isReady()).isTrue();
+    }
+
+    @Test
+    void saveConfigAllowsClearingTheStoredApiKeyForHttpEngines() {
+        llmConfigService.saveConfig(LlmConfigVO.builder()
+                .provider("openai")
+                .engine("http")
+                .apiBase("https://api.openai.com/v1")
+                .model("gpt-4o")
+                .clearApiKey(true)
+                .build());
+
+        ArgumentCaptor<GeneralSettingsVO> captor = ArgumentCaptor.forClass(GeneralSettingsVO.class);
+        verify(settingsService).saveGeneralSettings(captor.capture());
+        assertThat(captor.getValue().getApiKey()).isEmpty();
+        assertThat(captor.getValue().isClearApiKey()).isTrue();
+
+        when(settingsService.getGeneralSettings()).thenReturn(captor.getValue());
+        LlmConfigVO reloaded = llmConfigService.getConfig();
+        assertThat(reloaded.getApiKey()).isEmpty();
+        assertThat(reloaded.isEnabled()).isFalse();
+        assertThat(reloaded.isReady()).isFalse();
+    }
+
+    @Test
+    void testConfigStillRequiresAnApiKeyForHttpEngines() {
+        LlmOperationResultVO result = llmConfigService.testConfig(LlmConfigVO.builder()
+                .provider("openai")
+                .engine("http")
+                .apiBase("https://api.openai.com/v1")
+                .model("gpt-4o")
+                .clearApiKey(true)
+                .build());
+
+        assertThat(result.getStatus()).isNotZero();
+        assertThat(result.getCode()).isEqualTo("llm.config.missing_api_key");
+    }
+
+    @Test
+    void saveConfigStillRejectsAMissingApiKeyWithoutTheClearIntent() {
+        when(settingsService.getGeneralSettings()).thenReturn(GeneralSettingsVO.builder()
+                .theme("dark")
+                .compact(true)
+                .desktopNotify(true)
+                .notifySound(false)
+                .sessionTimeout(45)
+                .requireLogin(true)
+                .llmProvider("openai")
+                .apiKey("")
+                .model("gpt-4o")
+                .baseUrl("https://api.openai.com/v1")
+                .build());
+
+        assertThatThrownBy(() -> llmConfigService.saveConfig(LlmConfigVO.builder()
+                .provider("openai")
+                .engine("http")
+                .apiBase("https://api.openai.com/v1")
+                .model("gpt-4o")
+                .build()))
+                .isInstanceOf(LlmGatewayException.class)
+                .hasMessageContaining("API key");
     }
 
     @Test
@@ -358,6 +421,24 @@ class LlmConfigServiceTest {
         ArgumentCaptor<GeneralSettingsVO> captor = ArgumentCaptor.forClass(GeneralSettingsVO.class);
         verify(settingsService).saveGeneralSettings(captor.capture());
         assertThat(captor.getValue().getBaseUrl()).isEqualTo("https://api.openai.com/v1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"?route=/", "?route=/chat/completions", "?tenant=a%2Fb+%26#gateway"})
+    void saveAndReadConfigShouldNormalizeOnlyTheUrlPathTest(String suffix) {
+        llmConfigService.saveConfig(LlmConfigVO.builder()
+                .provider("ollama")
+                .apiBase(" http://localhost:11434/v1/chat/completions/" + suffix + " ")
+                .model("llama3")
+                .enabled(true)
+                .build());
+
+        ArgumentCaptor<GeneralSettingsVO> captor = ArgumentCaptor.forClass(GeneralSettingsVO.class);
+        verify(settingsService).saveGeneralSettings(captor.capture());
+        String expected = "http://localhost:11434/v1" + suffix;
+        assertThat(captor.getValue().getBaseUrl()).isEqualTo(expected);
+        when(settingsService.getGeneralSettings()).thenReturn(captor.getValue());
+        assertThat(llmConfigService.getConfig().getApiBase()).isEqualTo(expected);
     }
 
     @Test
@@ -621,6 +702,24 @@ class LlmConfigServiceTest {
         assertThat(result.getStatus()).isEqualTo(1);
         assertThat(result.getCode()).isEqualTo("llm.config.invalid_max_tokens");
         assertThat(result.getHint()).contains("200000");
+    }
+
+    @Test
+    void saveConfigShouldRejectAModelLongerThanTheAiRecordColumnsTest() {
+        LlmConfigVO config = llmConfigService.getConfig();
+        config.setModel("m".repeat(129));
+
+        // rmq_ai_conversation.model and rmq_ai_run.model store the id verbatim in VARCHAR(128):
+        // accepting it here would let the conversation's first message fail on the insert instead.
+        assertThatThrownBy(() -> llmConfigService.saveConfig(config))
+                .isInstanceOfSatisfying(LlmGatewayException.class, error -> {
+                    assertThat(error.getStatusCode()).isEqualTo(400);
+                    assertThat(error.getCode()).isEqualTo("llm.config.invalid_model");
+                });
+
+        // The column width itself is storable: one character less must still be accepted.
+        config.setModel("m".repeat(128));
+        llmConfigService.saveConfig(config);
     }
 
     @Test

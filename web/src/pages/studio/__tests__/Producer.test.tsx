@@ -172,6 +172,75 @@ describe('ProducerPage', () => {
     expect(await screen.findByRole('option', { name: 'payment-events' })).toBeInTheDocument();
   });
 
+  it('reports a failed instance discovery with a retry that recovers the selector', async () => {
+    vi.mocked(listInstances).mockRejectedValueOnce(new Error('instance discovery failed'));
+    const user = userEvent.setup();
+    renderWithProviders(<ProducerPage />);
+
+    expect(await screen.findByText('实例列表加载失败，请稍后重试')).toBeInTheDocument();
+    expect(fetchTopicList).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: '重试' }));
+
+    await waitFor(() => expect(listInstances).toHaveBeenCalledTimes(2));
+    await user.click(screen.getAllByRole('combobox')[0]);
+    expect(await screen.findByRole('option', { name: 'instance-1' })).toBeInTheDocument();
+    expect(screen.queryByText('实例列表加载失败，请稍后重试')).not.toBeInTheDocument();
+  });
+
+  it('keeps the loaded topic options when the topic refresh fails', async () => {
+    const user = userEvent.setup();
+    render(
+      <App>
+        <LangProvider>
+          <LanguageSwitch />
+          <ProducerPage />
+        </LangProvider>
+      </App>,
+    );
+
+    await waitFor(() => expect(fetchTopicList).toHaveBeenCalledTimes(1));
+    // A language change re-runs the topic effect (it feeds a localized error
+    // message); make every refresh from here on fail.
+    vi.mocked(fetchTopicList).mockRejectedValue(new Error('topic list failed'));
+    await user.click(screen.getByRole('button', { name: 'switch-language' }));
+    await waitFor(() => expect(fetchTopicList).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('Failed to fetch topic list')).toBeInTheDocument();
+
+    // The failed refresh must not repaint the selector as an empty success.
+    await user.click(screen.getAllByRole('combobox')[1]);
+    expect(await screen.findByRole('option', { name: 'order-events' })).toBeInTheDocument();
+    expect(await screen.findByRole('option', { name: 'payment-events' })).toBeInTheDocument();
+  });
+
+  it('keeps the loaded producer group options when the selector lookup fails', async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<ProducerPage />);
+
+    await waitFor(() => expect(fetchTopicList).toHaveBeenCalledTimes(1));
+    const [, topicSelect, groupInput] = screen.getAllByRole('combobox');
+    fireEvent.mouseDown(topicSelect.parentElement!);
+    await user.click(
+      await screen.findByText('order-events', { selector: '.ant-select-item-option-content' }),
+    );
+
+    await user.click(groupInput);
+    await waitFor(() => expect(fetchProducerGroups).toHaveBeenCalledTimes(1));
+    expect(await screen.findByRole('option', { name: 'pg-order' })).toBeInTheDocument();
+
+    // Every lookup from here on fails; the search keeps firing per keystroke.
+    vi.mocked(fetchProducerGroups).mockRejectedValue(new Error('group lookup failed'));
+    await user.type(groupInput, 'pay');
+    await waitFor(() =>
+      expect(vi.mocked(fetchProducerGroups).mock.calls.length).toBeGreaterThan(1),
+    );
+    expect((await screen.findAllByText('获取生产者组列表失败')).length).toBeGreaterThan(0);
+
+    // The failed lookup must not repaint the selector as an empty success: the
+    // query 'pay' still filters the retained options down to pg-payment.
+    expect(screen.getByRole('option', { name: 'pg-payment' })).toBeInTheDocument();
+  });
+
   it('discovers producer groups from selector interactions after topic selection', async () => {
     const user = userEvent.setup();
     renderWithProviders(<ProducerPage />);
@@ -631,6 +700,109 @@ describe('ProducerPage', () => {
         'instance-1',
         'payment-events',
         undefined,
+      );
+    });
+    expect(await screen.findByText('payment-producer-1')).toBeInTheDocument();
+  });
+
+  it('clears stale connection results when the producer group changes', async () => {
+    const user = userEvent.setup();
+    vi.mocked(queryProducerConnection).mockResolvedValue(
+      producerResult([
+        {
+          clientId: 'producer-1',
+          clientAddr: '192.168.1.10',
+          topic: 'order-events',
+          producerGroup: 'pg-order',
+          language: 'JAVA',
+          versionDesc: '5.1.0',
+        },
+      ]),
+    );
+    renderWithProviders(<ProducerPage />);
+
+    await waitFor(() => expect(fetchTopicList).toHaveBeenCalledTimes(1));
+    const [, topicSelect, groupInput] = screen.getAllByRole('combobox');
+    fireEvent.mouseDown(topicSelect.parentElement!);
+    await user.click(
+      await screen.findByText('order-events', { selector: '.ant-select-item-option-content' }),
+    );
+    await user.type(groupInput, 'pg-order');
+    await user.click(screen.getByRole('button', { name: /搜索/ }));
+
+    expect(await screen.findByText('producer-1')).toBeInTheDocument();
+    expect(await screen.findByText('生产者连接健康')).toBeInTheDocument();
+
+    // Editing the group after a completed query is a criteria change like a topic edit:
+    // the rows on screen no longer describe what the form would search for.
+    await user.type(groupInput, '-v2');
+
+    await waitFor(() => {
+      expect(screen.queryByText('producer-1')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText('生产者连接健康')).not.toBeInTheDocument();
+    expect(screen.queryByText('就绪')).not.toBeInTheDocument();
+  });
+
+  it('discards a slow connection response after the producer group changes', async () => {
+    const user = userEvent.setup();
+    let resolveGroupAQuery: ((value: ProducerConnectionResult) => void) | undefined;
+    vi.mocked(queryProducerConnection)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveGroupAQuery = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(
+        producerResult([
+          {
+            clientId: 'payment-producer-1',
+            clientAddr: '192.168.1.20',
+            topic: 'order-events',
+            producerGroup: 'pg-payment',
+            language: 'JAVA',
+            versionDesc: '5.1.0',
+          },
+        ]),
+      );
+    renderWithProviders(<ProducerPage />);
+
+    await waitFor(() => expect(fetchTopicList).toHaveBeenCalledTimes(1));
+    const [, topicSelect, groupInput] = screen.getAllByRole('combobox');
+    fireEvent.mouseDown(topicSelect.parentElement!);
+    await user.click(
+      await screen.findByText('order-events', { selector: '.ant-select-item-option-content' }),
+    );
+    await user.type(groupInput, 'pg-order');
+    await user.click(screen.getByRole('button', { name: /搜索/ }));
+    await waitFor(() => expect(queryProducerConnection).toHaveBeenCalledTimes(1));
+
+    // While the pg-order query is still pending, edit the group.
+    await user.type(groupInput, '2');
+
+    resolveGroupAQuery?.(
+      producerResult([
+        {
+          clientId: 'stale-producer',
+          clientAddr: '192.168.1.10',
+          language: 'JAVA',
+          versionDesc: '5.1.0',
+        },
+      ]),
+    );
+    await waitFor(() => {
+      expect(screen.queryByText('stale-producer')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText('生产者连接健康')).not.toBeInTheDocument();
+
+    // The group edit must also release the in-flight slot so a fresh query runs.
+    await user.click(screen.getByRole('button', { name: /搜索/ }));
+    await waitFor(() => {
+      expect(queryProducerConnection).toHaveBeenLastCalledWith(
+        'instance-1',
+        'order-events',
+        'pg-order2',
       );
     });
     expect(await screen.findByText('payment-producer-1')).toBeInTheDocument();

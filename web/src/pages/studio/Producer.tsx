@@ -28,6 +28,7 @@ import {
   Statistic,
   Table,
   Tag,
+  Typography,
 } from 'antd';
 import { DownloadSimple, MagnifyingGlass } from '@phosphor-icons/react';
 import { useLang } from '../../i18n/LangContext';
@@ -42,7 +43,7 @@ import {
 } from '../../api/producer';
 import { supportsApacheRuntime, type Instance } from '../../api/instance';
 import { listInstances } from '../../services/instanceService';
-import { buildCsv, downloadCsv, type CsvColumn } from '../../utils/download';
+import { buildCsv, downloadCsv, localExportDateStamp, type CsvColumn } from '../../utils/download';
 
 const readinessConfig: Record<ProducerReadiness, { color: string; type: 'success' | 'warning' }> = {
   READY: { color: 'success', type: 'success' },
@@ -83,6 +84,8 @@ const ProducerPage = () => {
   const [failedBrokers, setFailedBrokers] = useState<string[]>([]);
   const [failedProducerGroups, setFailedProducerGroups] = useState<string[]>([]);
   const [instances, setInstances] = useState<Instance[]>([]);
+  const [instancesLoadFailed, setInstancesLoadFailed] = useState(false);
+  const [instancesReloadNonce, setInstancesReloadNonce] = useState(0);
   const [selectedInstanceId, setSelectedInstanceId] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(false);
   const { t } = useLang();
@@ -105,6 +108,7 @@ const ProducerPage = () => {
         if (cancelled) return;
         const apacheInstances = nextInstances.filter(supportsApacheRuntime);
         setInstances(apacheInstances);
+        setInstancesLoadFailed(false);
         setSelectedInstanceId((current) =>
           apacheInstances.some((instance) => instance.name === current)
             ? current
@@ -112,19 +116,23 @@ const ProducerPage = () => {
         );
       })
       .catch(() => {
+        // A failed discovery says nothing about the deployments that exist: silently
+        // emptying the selector would present the page as an environment without
+        // instances, with no way back. Report the failure with a retry instead,
+        // the way the broker-cluster page treats the same load (#6348).
         if (!cancelled) {
-          setInstances([]);
+          setInstancesLoadFailed(true);
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [instancesReloadNonce]);
 
   // Invalidates any in-flight connection query and drops its visible results,
-  // shared by every scope change (instance / topic) so a slow response can never
-  // repopulate results that belong to a different scope.
+  // shared by every scope change (instance / topic / producer group) so a slow
+  // response can never repopulate results that belong to a different scope.
   const resetConnectionQuery = () => {
     queryRequestIdRef.current += 1;
     queryInFlightRef.current = null;
@@ -168,8 +176,11 @@ const ProducerPage = () => {
         }
       })
       .catch(() => {
+        // A failed refresh says nothing about the topics that exist. Keep the
+        // options the operator is looking at (a fresh failure is reported by the
+        // toast; an instance switch clears the list explicitly) instead of
+        // replacing them with an empty success-shaped selector.
         if (!cancelled) {
-          setTopicList([]);
           message.error(fetchTopicFailedMessage);
         }
       });
@@ -203,7 +214,10 @@ const ProducerPage = () => {
       }
     } catch {
       if (requestId === producerGroupRequestIdRef.current) {
-        setProducerGroups([]);
+        // A failed lookup is not an empty selector: keep the previously loaded
+        // options visible (the operator can retry by editing the query) instead
+        // of silently presenting the failure as "no producer groups".
+        message.error(t('producer.fetchProducerGroupsFailed'));
       }
     }
   };
@@ -314,7 +328,7 @@ const ProducerPage = () => {
       readiness: connectionSummary?.readiness,
       warnings,
     }));
-    const filename = `rocketmq-producer-connections-${new Date().toISOString().slice(0, 10)}.csv`;
+    const filename = `rocketmq-producer-connections-${localExportDateStamp()}.csv`;
     const csv = buildCsv(PRODUCER_CONNECTION_EXPORT_COLUMNS, rows);
     downloadCsv(filename, csv);
   };
@@ -342,6 +356,7 @@ const ProducerPage = () => {
               value={selectedInstanceId}
               onChange={handleInstanceChange}
               placeholder="Select instance"
+              status={instancesLoadFailed ? 'error' : undefined}
               style={{ width: 220 }}
               options={instances.map((instance) => ({
                 value: instance.name,
@@ -375,6 +390,12 @@ const ProducerPage = () => {
               onSearch={(value) => {
                 void loadProducerGroups(value);
               }}
+              onChange={() => {
+                // Editing the optional group filter is a criteria change like a topic edit:
+                // an in-flight query belongs to the group it was started with, and its rows
+                // must not survive the edit or land underneath the new criteria.
+                resetConnectionQuery();
+              }}
               filterOption={(inputValue, option) =>
                 option?.value.toLowerCase().includes(inputValue.toLowerCase()) ?? false
               }
@@ -392,6 +413,20 @@ const ProducerPage = () => {
             </Button>
           </Form.Item>
         </Form>
+
+        {instancesLoadFailed && (
+          <Flex align="center" gap={8} style={{ marginBottom: 16 }}>
+            <Typography.Text type="danger">{t('instance.listLoadFailed')}</Typography.Text>
+            <Button
+              type="link"
+              size="small"
+              style={{ padding: 0, height: 'auto' }}
+              onClick={() => setInstancesReloadNonce((nonce) => nonce + 1)}
+            >
+              {t('common.retry')}
+            </Button>
+          </Flex>
+        )}
 
         <Flex justify="flex-end" style={{ marginBottom: 16 }}>
           <Button

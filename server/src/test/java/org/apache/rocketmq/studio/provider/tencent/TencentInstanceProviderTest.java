@@ -57,6 +57,7 @@ import org.apache.rocketmq.studio.common.exception.BusinessException;
 import org.apache.rocketmq.studio.instance.InstanceRepository;
 import org.apache.rocketmq.studio.instance.InstanceVO;
 import org.apache.rocketmq.studio.instance.group.ConsumerGroupVO;
+import org.apache.rocketmq.studio.provider.apache.ConsumerLagResolver;
 import org.apache.rocketmq.studio.instance.group.QueueProgressVO;
 import org.apache.rocketmq.studio.instance.group.ResetConsumerOffsetPreviewVO;
 import org.apache.rocketmq.studio.instance.group.SubscriptionEntryVO;
@@ -78,6 +79,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
 import java.util.TimeZone;
@@ -356,6 +359,28 @@ class TencentInstanceProviderTest {
     }
 
     @Test
+    void listConsumerGroupsPageShouldUseTencentNativePaginationTest() throws Exception {
+        ConsumeGroupItem item = new ConsumeGroupItem();
+        item.setConsumerGroup("GID_page-3");
+        DescribeConsumerGroupListResponse response = new DescribeConsumerGroupListResponse();
+        response.setTotalCount(201L);
+        response.setData(new ConsumeGroupItem[]{item});
+        when(client.DescribeConsumerGroupList(any())).thenReturn(response);
+
+        var page = provider.listConsumerGroupsPage(STUDIO_INSTANCE_ID, null, 3, 100);
+
+        assertThat(page.getTotal()).isEqualTo(201L);
+        assertThat(page.getPage()).isEqualTo(3);
+        assertThat(page.getSize()).isEqualTo(100);
+        assertThat(page.getItems()).extracting(ConsumerGroupVO::getName).containsExactly("GID_page-3");
+        ArgumentCaptor<DescribeConsumerGroupListRequest> captor =
+                ArgumentCaptor.forClass(DescribeConsumerGroupListRequest.class);
+        verify(client).DescribeConsumerGroupList(captor.capture());
+        assertThat(captor.getValue().getOffset()).isEqualTo(200L);
+        assertThat(captor.getValue().getLimit()).isEqualTo(100L);
+    }
+
+    @Test
     void countTopicsShouldFallBackToCompleteListingPastLegacyTenThousandCapTest() throws Exception {
         when(client.DescribeTopicList(any())).thenAnswer(invocation -> {
             DescribeTopicListRequest request = invocation.getArgument(0);
@@ -543,6 +568,21 @@ class TencentInstanceProviderTest {
     }
 
     @Test
+    void updateTopicShouldRejectAPermissionTheVendorCannotApplyTest() {
+        TopicVO topic = new TopicVO();
+        topic.setName("orders");
+        topic.setType(TopicType.NORMAL);
+        topic.setPerm(TopicPerm.RO);
+
+        assertThatThrownBy(() -> provider.updateTopic(STUDIO_INSTANCE_ID, topic))
+                .isInstanceOfSatisfying(BusinessException.class, exception -> {
+                    assertThat(exception.getCode()).isEqualTo(400);
+                    assertThat(exception.getMessage()).contains("read-write");
+                });
+        verifyNoInteractions(client);
+    }
+
+    @Test
     void getTopicConsumersShouldMapSubscriptionsTest() throws Exception {
         SubscriptionData subscription = new SubscriptionData();
         subscription.setConsumerGroup("GID_orders");
@@ -558,6 +598,26 @@ class TencentInstanceProviderTest {
         assertThat(consumers).hasSize(1);
         assertThat(consumers.get(0).getGroup()).isEqualTo("GID_orders");
         assertThat(consumers.get(0).getDiffTotal()).isEqualTo(42L);
+    }
+
+    @Test
+    void getTopicConsumersShouldDeriveTheSubscriptionModelFromTheMessageModelTest() throws Exception {
+        SubscriptionData subscription = new SubscriptionData();
+        subscription.setConsumerGroup("GID_orders");
+        // The vendor reports the consumption mechanism in ConsumeType (PUSH/PULL/POP); the
+        // subscription model the contract carries lives in MessageModel.
+        subscription.setConsumeType("PUSH");
+        subscription.setMessageModel("CLUSTERING");
+        subscription.setConsumerLag(42L);
+        DescribeTopicResponse response = new DescribeTopicResponse();
+        response.setSubscriptionData(new SubscriptionData[]{subscription});
+        when(client.DescribeTopic(any())).thenReturn(response);
+
+        List<TopicConsumerVO> consumers = provider.getTopicConsumers(STUDIO_INSTANCE_ID, "orders");
+
+        assertThat(consumers).hasSize(1);
+        assertThat(consumers.get(0).getConsumeType()).isEqualTo(ConsumeType.CLUSTERING);
+        assertThat(consumers.get(0).getMessageModel()).isEqualTo("CLUSTERING");
     }
 
     @Test
@@ -613,6 +673,18 @@ class TencentInstanceProviderTest {
         assertThat(captor.getAllValues())
                 .extracting(DescribeTopicRequest::getLimit)
                 .containsOnly(100L);
+    }
+
+    @Test
+    void getTopicConsumersShouldRejectIncompletePageWhenSubscriptionCountRequiresMoreTest() throws Exception {
+        DescribeTopicResponse response = new DescribeTopicResponse();
+        response.setSubscriptionCount(2L);
+        response.setSubscriptionData(new SubscriptionData[]{subscription("GID_partial")});
+        when(client.DescribeTopic(any())).thenReturn(response);
+
+        assertThatThrownBy(() -> provider.getTopicConsumers(STUDIO_INSTANCE_ID, "orders"))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(502));
     }
 
     @Test
@@ -673,6 +745,48 @@ class TencentInstanceProviderTest {
     }
 
     @Test
+    void listConsumerGroupsShouldUseTheDetailClientAndLagCountsTest() throws Exception {
+        ConsumeGroupItem item = new ConsumeGroupItem();
+        item.setConsumerGroup("GID_orders");
+        DescribeConsumerGroupListResponse response = new DescribeConsumerGroupListResponse();
+        response.setData(new ConsumeGroupItem[]{item});
+        when(client.DescribeConsumerGroupList(any())).thenReturn(response);
+        DescribeConsumerGroupResponse detail = new DescribeConsumerGroupResponse();
+        detail.setCreatedTime(1600000000000L);
+        detail.setConsumeModel("CLUSTERING");
+        detail.setConsumerNum(3L);
+        detail.setConsumerLag(42L);
+        when(client.DescribeConsumerGroup(any())).thenReturn(detail);
+
+        List<ConsumerGroupVO> groups = provider.listConsumerGroups(STUDIO_INSTANCE_ID, null);
+
+        assertThat(groups).singleElement().satisfies(group -> {
+            assertThat(group.getOnlineInstances()).isEqualTo(3);
+            assertThat(group.getTotalLag()).isEqualTo(42L);
+        });
+    }
+
+    @Test
+    void listConsumerGroupsShouldReportUnmeasurableCountsAsUnknownTest() throws Exception {
+        ConsumeGroupItem item = new ConsumeGroupItem();
+        item.setConsumerGroup("GID_stale");
+        DescribeConsumerGroupListResponse response = new DescribeConsumerGroupListResponse();
+        response.setData(new ConsumeGroupItem[]{item});
+        when(client.DescribeConsumerGroupList(any())).thenReturn(response);
+        // The list model carries neither number, and the detail lookup may fail on its own: the row
+        // must not turn the missing values into measured zeros.
+        when(client.DescribeConsumerGroup(any()))
+                .thenThrow(new BusinessException(502, "group detail unavailable"));
+
+        List<ConsumerGroupVO> groups = provider.listConsumerGroups(STUDIO_INSTANCE_ID, null);
+
+        assertThat(groups).singleElement().satisfies(group -> {
+            assertThat(group.getOnlineInstances()).isEqualTo(ConsumerLagResolver.UNKNOWN);
+            assertThat(group.getTotalLag()).isEqualTo(ConsumerLagResolver.UNKNOWN);
+        });
+    }
+
+    @Test
     void listConsumerGroupsShouldContinuePastTenThousandRecordsWhenTotalCountRequiresItTest() throws Exception {
         ConsumeGroupItem item = new ConsumeGroupItem();
         item.setConsumerGroup("GID_page");
@@ -710,6 +824,39 @@ class TencentInstanceProviderTest {
         assertThat(captor.getValue().getMaxRetryTimes()).isEqualTo(20L);
         assertThat(created.getInstanceId()).isEqualTo(STUDIO_INSTANCE_PK);
         assertThat(created.getRetryMaxTimes()).isEqualTo(20);
+    }
+
+    @Test
+    void createConsumerGroupShouldRejectABroadcastingModelTheOpenApiCannotApplyTest() throws Exception {
+        ConsumerGroupVO group = new ConsumerGroupVO();
+        group.setName("GID_broadcast");
+        // what the AI tool's group-create input and any API caller can send
+        group.setConsumeType(ConsumeType.BROADCASTING);
+
+        assertThatThrownBy(() -> provider.createConsumerGroup(STUDIO_INSTANCE_ID, group))
+                .isInstanceOfSatisfying(BusinessException.class, error -> {
+                    assertThat(error.getCode()).isEqualTo(400);
+                    assertThat(error.getMessage()).contains("clustering");
+                });
+        // CreateConsumerGroupRequest has no consume-model field, so nothing may be sent.
+        verifyNoInteractions(client);
+    }
+
+    @Test
+    void createConsumerGroupShouldStillApplyTheOrderedAndRetrySettingsTest() throws Exception {
+        when(client.CreateConsumerGroup(any())).thenReturn(null);
+        ConsumerGroupVO group = new ConsumerGroupVO();
+        group.setName("GID_ordered");
+        group.setDeliveryOrderType("MESSAGES_ORDER");
+        group.setRetryMaxTimes(20);
+
+        provider.createConsumerGroup(STUDIO_INSTANCE_ID, group);
+
+        ArgumentCaptor<CreateConsumerGroupRequest> captor = ArgumentCaptor.forClass(CreateConsumerGroupRequest.class);
+        verify(client).CreateConsumerGroup(captor.capture());
+        assertThat(captor.getValue().getConsumeMessageOrderly()).isTrue();
+        assertThat(captor.getValue().getMaxRetryTimes()).isEqualTo(20L);
+        assertThat(captor.getValue().getConsumeEnable()).isTrue();
     }
 
     @Test
@@ -947,6 +1094,23 @@ class TencentInstanceProviderTest {
     }
 
     @Test
+    void queryMessagesByMsgIdShouldReportUnknownSizeTest() throws Exception {
+        DescribeMessageResponse detail = new DescribeMessageResponse();
+        detail.setMessageId("MSG-1");
+        detail.setShowTopicName("orders");
+        detail.setBody("hello body");
+        detail.setProduceTime("2024-09-12 14:06:55,591");
+        when(client.DescribeMessage(any())).thenReturn(detail);
+
+        List<MessageRecordVO> messages =
+                provider.queryMessages(STUDIO_INSTANCE_ID, "orders", "MSG-1", null, null, null, null);
+
+        // DescribeMessage carries no body size; the record must not claim a fabricated zero.
+        assertThat(messages).singleElement()
+                .satisfies(record -> assertThat(record.getSize()).isEqualTo(MessageRecordVO.UNKNOWN_SIZE));
+    }
+
+    @Test
     void getMessageTraceShouldPreserveOffsetsForAllTimestampedStagesTest() throws Exception {
         MessageTraceItem produce = new MessageTraceItem();
         produce.setStage("produce");
@@ -1107,6 +1271,34 @@ class TencentInstanceProviderTest {
     }
 
     @Test
+    void queryMessagesShouldFlagIncompleteProviderPageTest() throws Exception {
+        DescribeMessageListResponse response = new DescribeMessageListResponse();
+        response.setTotalCount(1L);
+        response.setData(null);
+        when(client.DescribeMessageList(any())).thenReturn(response);
+        MessageQueryResult result = provider.queryMessagesDetailed(
+                STUDIO_INSTANCE_ID, "orders", null, null, null, 1600000000000L, 1600001000000L);
+        assertThat(result.messages()).isEmpty();
+        assertThat(result.mayBeTruncated()).isTrue();
+        verify(client).DescribeMessageList(any());
+    }
+
+    @Test
+    void queryMessagesShouldKeepConfirmedEmptyProviderPageCompleteTest() throws Exception {
+        DescribeMessageListResponse response = new DescribeMessageListResponse();
+        response.setTotalCount(0L);
+        response.setData(null);
+        when(client.DescribeMessageList(any())).thenReturn(response);
+
+        MessageQueryResult result = provider.queryMessagesDetailed(
+                STUDIO_INSTANCE_ID, "orders", null, null, null,
+                1600000000000L, 1600001000000L);
+
+        assertThat(result.messages()).isEmpty();
+        assertThat(result.mayBeTruncated()).isFalse();
+    }
+
+    @Test
     void queryMessagesShouldReportTheProviderResultBudget() throws Exception {
         // A full first page and a large TotalCount mean the provider stopped because it reached
         // its result budget, not because Tencent returned the final page.
@@ -1132,6 +1324,42 @@ class TencentInstanceProviderTest {
                         TencentInstanceProvider.MESSAGE_QUERY_HARD_LIMIT
                                 / TencentInstanceProvider.MESSAGE_LIMIT))
                 .DescribeMessageList(any());
+    }
+
+    @Test
+    void queryMessagesShouldAdvanceByConsumedRowsWhenAPageSkipsAnAbsentEntryTest() throws Exception {
+        // The SDK maps a JSON null array element to a null element and the provider skips it, but
+        // the next page must still start after every row the API already returned.
+        when(client.DescribeMessageList(any())).thenAnswer(invocation -> {
+            DescribeMessageListRequest request = invocation.getArgument(0);
+            int start = request.getOffset().intValue();
+            int size = Math.min(request.getLimit().intValue(), Math.max(150 - start, 0));
+            MessageItem[] items = new MessageItem[size];
+            for (int i = 0; i < size; i++) {
+                MessageItem item = new MessageItem();
+                item.setMsgId("MSG-" + (start + i + 1));
+                item.setProduceTime("2024-09-12 14:06:55,591");
+                items[i] = item;
+            }
+            if (start == 0) {
+                items[50] = null;
+            }
+            DescribeMessageListResponse response = new DescribeMessageListResponse();
+            response.setData(items);
+            response.setTotalCount(150L);
+            return response;
+        });
+
+        List<MessageRecordVO> messages = provider.queryMessages(STUDIO_INSTANCE_ID, "orders", null,
+                null, null, 1600000000000L, 1600001000000L);
+
+        ArgumentCaptor<DescribeMessageListRequest> captor = ArgumentCaptor.forClass(DescribeMessageListRequest.class);
+        verify(client, org.mockito.Mockito.times(2)).DescribeMessageList(captor.capture());
+        assertThat(captor.getAllValues().get(0).getOffset()).isZero();
+        assertThat(captor.getAllValues().get(1).getOffset())
+                .isEqualTo((long) TencentInstanceProvider.MESSAGE_LIMIT);
+        assertThat(messages).extracting(MessageRecordVO::getMsgId).doesNotHaveDuplicates();
+        assertThat(messages).hasSize(149);
     }
 
     @Test
@@ -1254,6 +1482,48 @@ class TencentInstanceProviderTest {
                 .isEqualTo(DeliveryStatus.pending);
     }
 
+    @Test
+    void queryMessagesShouldPreserveRowsFromIncompleteShortPageTest() throws Exception {
+        MessageItem item = new MessageItem();
+        item.setMsgId("kept");
+        DescribeMessageListResponse response = new DescribeMessageListResponse();
+        response.setTotalCount(2L);
+        response.setData(new MessageItem[]{item});
+        when(client.DescribeMessageList(any())).thenReturn(response);
+        MessageQueryResult result = provider.queryMessagesDetailed(
+                STUDIO_INSTANCE_ID, "orders", null, null, null, 1600000000000L, 1600001000000L);
+        assertThat(result.messages()).singleElement().extracting(MessageRecordVO::getMsgId).isEqualTo("kept");
+        assertThat(result.mayBeTruncated()).isTrue();
+        verify(client).DescribeMessageList(any());
+    }
+
+    @Test
+    void queryMessagesShouldKeepEarlierPageAndTaskIdWhenNextPageIsIncompleteTest() throws Exception {
+        MessageItem[] items = java.util.stream.IntStream.range(0, TencentInstanceProvider.MESSAGE_LIMIT)
+                .mapToObj(i -> {
+                    MessageItem item = new MessageItem();
+                    item.setMsgId("msg-" + i);
+                    return item;
+                })
+                .toArray(MessageItem[]::new);
+        DescribeMessageListResponse first = new DescribeMessageListResponse();
+        first.setData(items);
+        first.setTotalCount((long) items.length + 1);
+        first.setTaskRequestId("same-task");
+        DescribeMessageListResponse second = new DescribeMessageListResponse();
+        second.setTotalCount((long) items.length + 1);
+        when(client.DescribeMessageList(any())).thenReturn(first, second);
+        MessageQueryResult result = provider.queryMessagesDetailed(
+                STUDIO_INSTANCE_ID, "orders", null, null, null, 1600000000000L, 1600001000000L);
+        assertThat(result.messages()).hasSize(items.length);
+        assertThat(result.mayBeTruncated()).isTrue();
+        ArgumentCaptor<DescribeMessageListRequest> captor = ArgumentCaptor.forClass(DescribeMessageListRequest.class);
+        verify(client, org.mockito.Mockito.times(2)).DescribeMessageList(captor.capture());
+        assertThat(captor.getAllValues().get(1).getTaskRequestId()).isEqualTo("same-task");
+        assertThat(captor.getAllValues().get(1).getOffset()).isEqualTo((long) items.length);
+    }
+
+
     private DirectConsumeMessageDTO directConsumeRequest() {
         DirectConsumeMessageDTO request = new DirectConsumeMessageDTO();
         request.setInstanceId(STUDIO_INSTANCE_ID);
@@ -1263,4 +1533,114 @@ class TencentInstanceProviderTest {
         request.setClientId("client-a");
         return request;
     }
+
+    @Test
+    void getTopicConsumersShouldFetchPastLegacyTenThousandCapTest() throws Exception {
+        Deque<DescribeTopicResponse> pages = new ArrayDeque<>();
+        for (int page = 0; page < 100; page++) {
+            DescribeTopicResponse response = new DescribeTopicResponse();
+            response.setSubscriptionCount(10_005L);
+            response.setSubscriptionData(IntStream.range(page * 100, (page + 1) * 100)
+                    .mapToObj(index -> subscription("GID_" + index))
+                    .toArray(SubscriptionData[]::new));
+            pages.add(response);
+        }
+        DescribeTopicResponse tail = new DescribeTopicResponse();
+        tail.setSubscriptionCount(10_005L);
+        tail.setSubscriptionData(IntStream.range(10_000, 10_005)
+                .mapToObj(index -> subscription("GID_" + index))
+                .toArray(SubscriptionData[]::new));
+        pages.add(tail);
+        when(client.DescribeTopic(any())).thenAnswer(invocation -> pages.poll());
+
+        List<TopicConsumerVO> consumers = provider.getTopicConsumers(STUDIO_INSTANCE_ID, "orders");
+
+        // A silent stop at the legacy 100-page cap would report 10 000 consumers as the complete
+        // list while Tencent says 10 005 exist.
+        assertThat(consumers).hasSize(10_005);
+        assertThat(consumers.get(10_004).getGroup()).isEqualTo("GID_10004");
+        verify(client, times(101)).DescribeTopic(any());
+    }
+
+    @Test
+    void getTopicConsumersShouldReportUnknownLagWhenSubscriptionLagMissingTest() throws Exception {
+        DescribeTopicResponse response = new DescribeTopicResponse();
+        response.setSubscriptionData(new SubscriptionData[]{subscription("GID_no_lag")});
+        when(client.DescribeTopic(any())).thenReturn(response);
+
+        // DescribeTopic omitted the lag: the row must render unknown, not a measured zero backlog.
+        assertThat(provider.getTopicConsumers(STUDIO_INSTANCE_ID, "orders")).singleElement()
+                .satisfies(consumer -> assertThat(consumer.getDiffTotal())
+                        .isEqualTo(ConsumerLagResolver.UNKNOWN));
+    }
+
+    @Test
+    void getGroupProgressShouldReportUnknownLagWhenSubscriptionLagMissingTest() throws Exception {
+        SubscriptionData missing = new SubscriptionData();
+        missing.setTopic("orders");
+        SubscriptionData reported = new SubscriptionData();
+        reported.setTopic("payments");
+        reported.setConsumerLag(7L);
+        DescribeTopicListByGroupResponse response = new DescribeTopicListByGroupResponse();
+        response.setData(new SubscriptionData[]{missing, reported});
+        when(client.DescribeTopicListByGroup(any())).thenReturn(response);
+
+        List<QueueProgressVO> progress = provider.getGroupProgress(STUDIO_INSTANCE_ID, "GID_test");
+
+        assertThat(progress).hasSize(2);
+        assertThat(progress.get(0).getDiffTotal()).isEqualTo(ConsumerLagResolver.UNKNOWN);
+        assertThat(progress.get(1).getDiffTotal()).isEqualTo(7L);
+    }
+
+    @Test
+    void getMessageTraceShouldRejectEmptyTencentResponseTest() throws Exception {
+        when(client.DescribeMessageTrace(any())).thenReturn(null);
+
+        // An empty trace response is a vendor anomaly, not "the message has no trace": a trace
+        // view that renders zero nodes as a success hides the failure entirely.
+        assertThatThrownBy(() -> provider.getMessageTrace(STUDIO_INSTANCE_ID, "MSG-1", "orders"))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(502));
+    }
+
+    @Test
+    void queryMessagesByMsgIdShouldRejectUnparseablePropertiesTest() throws Exception {
+        DescribeMessageResponse detail = new DescribeMessageResponse();
+        detail.setMessageId("MSG-1");
+        detail.setShowTopicName("orders");
+        detail.setProperties("{\"UNIQ_KEY\":\"MSG-1\"");
+        when(client.DescribeMessage(any())).thenReturn(detail);
+
+        // The detail view cannot tell "no properties" from an unreadable payload, so a corrupt
+        // payload must fail explicitly instead of rendering a message without its properties.
+        assertThatThrownBy(() -> provider.queryMessages(STUDIO_INSTANCE_ID, "orders", "MSG-1", null, null, null, null))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(502));
+    }
+
+    @Test
+    void queryMessagesByMsgIdShouldRejectNonObjectPropertiesTest() throws Exception {
+        DescribeMessageResponse detail = new DescribeMessageResponse();
+        detail.setMessageId("MSG-1");
+        detail.setShowTopicName("orders");
+        detail.setProperties("[\"UNIQ_KEY\"]");
+        when(client.DescribeMessage(any())).thenReturn(detail);
+
+        assertThatThrownBy(() -> provider.queryMessages(STUDIO_INSTANCE_ID, "orders", "MSG-1", null, null, null, null))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(502));
+    }
+
+    @Test
+    void queryMessagesByMsgIdShouldRejectEmptyTencentDetailResponseTest() throws Exception {
+        when(client.DescribeMessage(any())).thenReturn(null);
+
+        // A null DescribeMessage body is a vendor anomaly, not a legitimate "no such message":
+        // unknown ids surface as ResourceNotFound (404) from the SDK instead.
+        assertThatThrownBy(() -> provider.queryMessages(STUDIO_INSTANCE_ID, "orders", "MSG-1", null, null, null, null))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(502));
+    }
+
 }
+

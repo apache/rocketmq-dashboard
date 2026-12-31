@@ -16,6 +16,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { formatUtcDateTime } from '../../utils/format';
 import {
   Table,
   Button,
@@ -23,7 +24,6 @@ import {
   Select,
   Tag,
   Modal,
-  Drawer,
   Card,
   Row,
   Col,
@@ -43,10 +43,13 @@ import {
   ClockCounterClockwise,
   Eye,
   PencilSimple,
+  Trash,
   Gauge,
   Info,
   DownloadSimple,
+  Plus,
 } from '@phosphor-icons/react';
+import { useNavigate } from 'react-router-dom';
 import PageHeader from '../../components/PageHeader';
 import InfoBanner from '../../components/InfoBanner';
 import { useLang } from '../../i18n/LangContext';
@@ -61,7 +64,9 @@ import {
   type LiteTopicSession,
 } from '../../api/liteTopic';
 import { listInstances, supportsApacheRuntime, type Instance } from '../../api/instance';
-import { buildCsv, downloadCsv, type CsvColumn } from '../../utils/download';
+import { deleteTopic } from '../../services/topicService';
+import { buildCsv, downloadCsv, localExportDateStamp, type CsvColumn } from '../../utils/download';
+import { tableScrollX } from '../../utils/table';
 
 const formatDuration = (ms: number | undefined | null): string => {
   if (ms == null) return '-';
@@ -71,11 +76,26 @@ const formatDuration = (ms: number | undefined | null): string => {
   return `${(ms / 3600000).toFixed(1)}h`;
 };
 
+/* LiteTopic instants (create / last-active) are epoch millis. Render them through the shared
+ * formatter like the other timestamp surfaces: a stable `YYYY-MM-DD HH:mm:ss` in the viewer's
+ * zone, instead of Date.toLocaleString's locale-dependent browser-local string. */
 export const formatTime = (timestamp: number | undefined | null): string => {
   if (timestamp == null || !Number.isFinite(timestamp)) return '-';
   const date = new Date(timestamp);
-  return Number.isNaN(date.getTime()) ? '-' : date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? '-' : formatUtcDateTime(date);
 };
+
+/**
+ * Sort key for a column value the provider can leave unset. The cells render `-` in that case
+ * (`formatDuration` / `formatTime`), and neither an absent TTL nor an absent last-active instant
+ * may sort as a measured zero: ascending, that would place the pattern before every measurable one
+ * as if it had expired first or been idle longest. Ant Design negates the comparator for a
+ * descending column, so the unset value has to stay last in both directions.
+ */
+const unmeasuredSortKey = (
+  value: number | undefined,
+  sortOrder?: 'ascend' | 'descend' | null,
+): number => value ?? (sortOrder === 'descend' ? Number.MIN_SAFE_INTEGER : Number.MAX_SAFE_INTEGER);
 
 const getProgressStatus = (percent: number): 'exception' | 'active' | 'normal' => {
   if (percent >= 90) return 'exception';
@@ -125,6 +145,7 @@ const collectNamespaces = (items: LiteTopicItem[]): string[] => {
 const LiteTopicPage: React.FC = () => {
   const { t } = useLang();
   const { message } = App.useApp();
+  const navigate = useNavigate();
   const messageRef = useRef(message);
   const translationRef = useRef(t);
 
@@ -132,6 +153,9 @@ const LiteTopicPage: React.FC = () => {
   const [topicList, setTopicList] = useState<LiteTopicItem[]>([]);
   const [quota, setQuota] = useState<LiteTopicQuota | null>(null);
   const [capabilitySupported, setCapabilitySupported] = useState(true);
+  const [capabilityFailed, setCapabilityFailed] = useState(false);
+  const [capabilityRetrying, setCapabilityRetrying] = useState(false);
+  const [capabilityRetryVersion, setCapabilityRetryVersion] = useState(0);
   const [patternFilter, setPatternFilter] = useState('');
   const [namespaceFilter, setNamespaceFilter] = useState('');
   const [ttlStatusFilter, setTTLStatusFilter] = useState('');
@@ -140,9 +164,10 @@ const LiteTopicPage: React.FC = () => {
   const [pageSize, setPageSize] = useState(10);
 
   // Session drawer
-  const [sessionDrawerOpen, setSessionDrawerOpen] = useState(false);
+  const [sessionModalOpen, setSessionModalOpen] = useState(false);
   const [sessionData, setSessionData] = useState<LiteTopicSession | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
+  const [sessionLoadFailed, setSessionLoadFailed] = useState(false);
   const [availableSessionIds, setAvailableSessionIds] = useState<string[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string>();
 
@@ -159,10 +184,21 @@ const LiteTopicPage: React.FC = () => {
   const [ttlInstanceOptions, setTtlInstanceOptions] = useState<Instance[]>([]);
   const [ttlInstancesLoading, setTtlInstancesLoading] = useState(false);
 
+  // Delete Lite parent modal
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<LiteTopicItem | null>(null);
+  const [deleteInstanceId, setDeleteInstanceId] = useState('');
+  const [deleteLoading, setDeleteLoading] = useState(false);
+  const [deleteInstanceOptions, setDeleteInstanceOptions] = useState<Instance[]>([]);
+  const [deleteInstancesLoading, setDeleteInstancesLoading] = useState(false);
+
   const mountedRef = useRef(false);
   const bootstrapRequestId = useRef(0);
   const displayRequestId = useRef(0);
+  const displayQueryRef = useRef<{ pattern?: string; namespace?: string }>({});
   const sessionRequestId = useRef(0);
+  const ttlInstanceRequestId = useRef(0);
+  const deleteInstanceRequestId = useRef(0);
 
   useEffect(() => {
     messageRef.current = message;
@@ -176,6 +212,7 @@ const LiteTopicPage: React.FC = () => {
       options: { clear?: boolean; collectNamespaceOptions?: boolean } = {},
     ) => {
       const requestId = ++displayRequestId.current;
+      displayQueryRef.current = { pattern, namespace };
 
       if (options.clear) {
         setTopicList([]);
@@ -219,12 +256,23 @@ const LiteTopicPage: React.FC = () => {
     const mountedState = mountedRef;
     const bootstrapCounter = bootstrapRequestId;
     const displayCounter = displayRequestId;
+    const ttlCounter = ttlInstanceRequestId;
     mountedState.current = true;
 
     const bootstrapId = ++bootstrapCounter.current;
     const initialDisplayRequestId = displayCounter.current;
     const bootstrapIsActive = () =>
       mountedState.current && bootstrapId === bootstrapCounter.current;
+
+    const loadNamespaceOptions = async () => {
+      if (!bootstrapIsActive()) return;
+      try {
+        const list = await queryLiteTopicList();
+        if (bootstrapIsActive()) setNamespaceOptions(collectNamespaces(list));
+      } catch {
+        // The active display request owns user-visible error handling.
+      }
+    };
 
     const initialize = async () => {
       try {
@@ -233,6 +281,7 @@ const LiteTopicPage: React.FC = () => {
         if (capability && capability.supported === false) {
           ++displayCounter.current;
           setCapabilitySupported(false);
+          setCapabilityFailed(false);
           setTopicList([]);
           setQuota(null);
           setLoading(false);
@@ -242,34 +291,36 @@ const LiteTopicPage: React.FC = () => {
         if (!bootstrapIsActive()) return;
         ++displayCounter.current;
         setCapabilitySupported(false);
+        setCapabilityFailed(true);
         setTopicList([]);
         setQuota(null);
         setLoading(false);
         return;
       }
 
+      setCapabilitySupported(true);
+      setCapabilityFailed(false);
       if (displayCounter.current === initialDisplayRequestId) {
-        await fetchData(undefined, undefined, { collectNamespaceOptions: true });
+        const query = displayQueryRef.current;
+        const unfiltered = !query.pattern && !query.namespace;
+        await fetchData(query.pattern, query.namespace, { collectNamespaceOptions: unfiltered });
+        if (!unfiltered) await loadNamespaceOptions();
       } else {
-        try {
-          const list = await queryLiteTopicList();
-          if (bootstrapIsActive()) {
-            setNamespaceOptions(collectNamespaces(list));
-          }
-        } catch {
-          // The active display request owns user-visible error handling.
-        }
+        await loadNamespaceOptions();
       }
     };
 
-    void initialize();
+    void initialize().finally(() => {
+      if (bootstrapIsActive()) setCapabilityRetrying(false);
+    });
 
     return () => {
       mountedState.current = false;
       ++bootstrapCounter.current;
       ++displayCounter.current;
+      ++ttlCounter.current;
     };
-  }, [fetchData]);
+  }, [capabilityRetryVersion, fetchData]);
 
   const handleSearch = () => {
     setCurrentPage(1);
@@ -291,17 +342,20 @@ const LiteTopicPage: React.FC = () => {
     const requestId = ++sessionRequestId.current;
     if (sessionIds) setAvailableSessionIds(sessionIds);
     setSelectedSessionId(sessionId);
-    setSessionDrawerOpen(true);
+    setSessionModalOpen(true);
     setSessionLoading(true);
     setSessionData(null);
+    setSessionLoadFailed(false);
     try {
       const data = await queryLiteTopicSession(sessionId);
       if (requestId !== sessionRequestId.current) return;
       setSessionData(data);
     } catch {
       if (requestId !== sessionRequestId.current) return;
+      // The drawer renders a missing detail as "no data", which a failed read cannot claim.
       message.error(t('liteTopic.fetchSessionFailed'));
       setSessionData(null);
+      setSessionLoadFailed(true);
     } finally {
       if (requestId === sessionRequestId.current) {
         setSessionLoading(false);
@@ -310,18 +364,21 @@ const LiteTopicPage: React.FC = () => {
   };
 
   const handleOpenExtendTTL = (record: LiteTopicItem) => {
+    const requestId = ++ttlInstanceRequestId.current;
     setExtendTTLForm({
       instanceId: '',
       topicPattern: record.topicPattern || '',
       newTTL: null,
     });
     setExtendTTLModalOpen(true);
+    setTtlInstanceOptions([]);
     // The TTL write is ownership-checked against the owning instance, so the
     // modal needs the Apache-vendor instance list; auto-select when only one
     // candidate exists.
     setTtlInstancesLoading(true);
     listInstances()
       .then((instances) => {
+        if (requestId !== ttlInstanceRequestId.current) return;
         const candidates = instances.filter(supportsApacheRuntime);
         setTtlInstanceOptions(candidates);
         setExtendTTLForm((form) =>
@@ -331,11 +388,17 @@ const LiteTopicPage: React.FC = () => {
         );
       })
       .catch(() => {
-        setTtlInstanceOptions([]);
+        if (requestId === ttlInstanceRequestId.current) setTtlInstanceOptions([]);
       })
       .finally(() => {
-        setTtlInstancesLoading(false);
+        if (requestId === ttlInstanceRequestId.current) setTtlInstancesLoading(false);
       });
+  };
+
+  const closeExtendTTL = () => {
+    ++ttlInstanceRequestId.current;
+    setExtendTTLModalOpen(false);
+    setTtlInstancesLoading(false);
   };
 
   const handleExtendTTL = async () => {
@@ -349,12 +412,78 @@ const LiteTopicPage: React.FC = () => {
         extendTTLForm.newTTL,
       );
       message.success(t('liteTopic.extendTtlSuccess'));
-      setExtendTTLModalOpen(false);
+      closeExtendTTL();
       void fetchData(patternFilter || undefined, namespaceFilter || undefined);
     } catch {
       message.error(t('liteTopic.extendTtlFailed'));
     } finally {
       setExtendTTLLoading(false);
+    }
+  };
+
+  const handleOpenDelete = (record: LiteTopicItem) => {
+    const requestId = ++deleteInstanceRequestId.current;
+    setDeleteTarget(record);
+    // The cascade warning must not trust the counts from the last list refresh: look the
+    // parent up again the moment the dialog opens, mirroring the topic page single delete.
+    // A failed lookup keeps the row counts and never blocks the delete.
+    queryLiteTopicList(record.topicPattern)
+      .then((items) => {
+        const fresh = items.find((item) => item.topicPattern === record.topicPattern);
+        if (!fresh) return;
+        setDeleteTarget((current) =>
+          current?.topicPattern === record.topicPattern
+            ? {
+                ...current,
+                topicCount: fresh.topicCount ?? current.topicCount,
+                consumerCount: fresh.consumerCount ?? current.consumerCount,
+              }
+            : current,
+        );
+      })
+      .catch(() => undefined);
+    setDeleteInstanceId('');
+    setDeleteModalOpen(true);
+    setDeleteInstanceOptions([]);
+    // The delete is ownership-checked against the owning instance, so the modal needs
+    // the Apache-vendor instance list; auto-select when only one candidate exists.
+    setDeleteInstancesLoading(true);
+    listInstances()
+      .then((instances) => {
+        if (requestId !== deleteInstanceRequestId.current) return;
+        const candidates = instances.filter(supportsApacheRuntime);
+        setDeleteInstanceOptions(candidates);
+        setDeleteInstanceId((current) =>
+          current === '' && candidates.length === 1 ? String(candidates[0].name) : current,
+        );
+      })
+      .catch(() => {
+        if (requestId === deleteInstanceRequestId.current) setDeleteInstanceOptions([]);
+      })
+      .finally(() => {
+        if (requestId === deleteInstanceRequestId.current) setDeleteInstancesLoading(false);
+      });
+  };
+
+  const closeDelete = () => {
+    ++deleteInstanceRequestId.current;
+    setDeleteModalOpen(false);
+    setDeleteInstancesLoading(false);
+  };
+
+  const handleDeleteParent = async () => {
+    const target = deleteTarget;
+    if (!target?.topicPattern || !deleteInstanceId) return;
+    setDeleteLoading(true);
+    try {
+      await deleteTopic(target.topicPattern, deleteInstanceId);
+      message.success(t('liteTopic.deleteSuccess', { name: target.topicPattern }));
+      closeDelete();
+      void fetchData(patternFilter || undefined, namespaceFilter || undefined);
+    } catch {
+      message.error(t('liteTopic.deleteFailed'));
+    } finally {
+      setDeleteLoading(false);
     }
   };
 
@@ -395,7 +524,7 @@ const LiteTopicPage: React.FC = () => {
         ttlStatusLabel: getTTLStatusLabel(item.ttlStatus),
         sessionCount: item.sessionIds?.length ?? 0,
       }));
-      const filename = `rocketmq-lite-topics-${new Date().toISOString().slice(0, 10)}.csv`;
+      const filename = `rocketmq-lite-topics-${localExportDateStamp()}.csv`;
       downloadCsv(filename, buildCsv(LITE_TOPIC_EXPORT_COLUMNS, rows));
       message.success(t('liteTopic.exportSuccess', { total: rows.length }));
     } catch {
@@ -410,6 +539,7 @@ const LiteTopicPage: React.FC = () => {
       title: t('liteTopic.namespace'),
       dataIndex: 'namespace',
       key: 'namespace',
+      width: 110,
       render: (text: string) => text || '-',
       ellipsis: true,
     },
@@ -417,6 +547,7 @@ const LiteTopicPage: React.FC = () => {
       title: t('liteTopic.pattern'),
       dataIndex: 'topicPattern',
       key: 'topicPattern',
+      width: 160,
       render: (text: string) => <span style={{ fontWeight: 500, color: '#1677ff' }}>{text}</span>,
       ellipsis: true,
     },
@@ -424,6 +555,7 @@ const LiteTopicPage: React.FC = () => {
       title: t('liteTopic.topicCount'),
       dataIndex: 'topicCount',
       key: 'topicCount',
+      width: 110,
       render: (val: number) => <span style={{ fontWeight: 500 }}>{val ?? '-'}</span>,
       sorter: (a, b) => (a.topicCount || 0) - (b.topicCount || 0),
     },
@@ -431,6 +563,7 @@ const LiteTopicPage: React.FC = () => {
       title: t('liteTopic.consumers'),
       dataIndex: 'consumerCount',
       key: 'consumerCount',
+      width: 110,
       render: (val: number) => <span style={{ fontWeight: 500 }}>{val ?? '-'}</span>,
       sorter: (a, b) => (a.consumerCount || 0) - (b.consumerCount || 0),
     },
@@ -438,6 +571,7 @@ const LiteTopicPage: React.FC = () => {
       title: t('liteTopic.backlog'),
       dataIndex: 'totalBacklog',
       key: 'totalBacklog',
+      width: 110,
       render: (val: number) => {
         const num = val ?? 0;
         const color = num > 10000 ? '#ff4d4f' : num > 0 ? '#fa8c16' : '#52c41a';
@@ -449,25 +583,32 @@ const LiteTopicPage: React.FC = () => {
       title: t('liteTopic.avgTtl'),
       dataIndex: 'averageTTL',
       key: 'averageTTL',
+      width: 110,
       render: (val: number) => formatDuration(val),
-      sorter: (a, b) => (a.averageTTL || 0) - (b.averageTTL || 0),
+      sorter: (a, b, sortOrder?: 'ascend' | 'descend' | null) =>
+        unmeasuredSortKey(a.averageTTL, sortOrder) - unmeasuredSortKey(b.averageTTL, sortOrder),
     },
     {
       title: t('liteTopic.status'),
       dataIndex: 'ttlStatus',
       key: 'ttlStatus',
+      width: 90,
       render: (status: string) => getTTLStatusTag(status),
     },
     {
       title: t('liteTopic.lastActive'),
       dataIndex: 'lastActiveTime',
       key: 'lastActiveTime',
+      width: 150,
       render: (val: number) => formatTime(val),
-      sorter: (a, b) => (a.lastActiveTime || 0) - (b.lastActiveTime || 0),
+      sorter: (a, b, sortOrder?: 'ascend' | 'descend' | null) =>
+        unmeasuredSortKey(a.lastActiveTime, sortOrder) -
+        unmeasuredSortKey(b.lastActiveTime, sortOrder),
     },
     {
       title: t('liteTopic.actions'),
       key: 'action',
+      width: 290,
       render: (_: unknown, record: LiteTopicItem) => (
         <Space size="small">
           <Button
@@ -494,6 +635,18 @@ const LiteTopicPage: React.FC = () => {
               {t('liteTopic.viewSessions')}
             </Button>
           )}
+          <Button
+            type="link"
+            size="small"
+            danger
+            icon={<Trash size={14} />}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleOpenDelete(record);
+            }}
+          >
+            {t('liteTopic.deleteParent')}
+          </Button>
         </Space>
       ),
     },
@@ -615,11 +768,30 @@ const LiteTopicPage: React.FC = () => {
     );
   };
 
-  // ─── Session Drawer Content ──────────────────────────────────
+  // ─── Session Modal Content ───────────────────────────────────
 
   const renderSessionContent = () => {
     if (sessionLoading) {
       return <div style={{ textAlign: 'center', padding: 40 }}>{t('common.loading')}...</div>;
+    }
+    if (sessionLoadFailed) {
+      return (
+        <Alert
+          type="error"
+          showIcon
+          message={t('liteTopic.fetchSessionFailed')}
+          action={
+            <Button
+              size="small"
+              onClick={() => {
+                if (selectedSessionId) void handleViewSessions(selectedSessionId);
+              }}
+            >
+              {t('common.retry')}
+            </Button>
+          }
+        />
+      );
     }
     if (!sessionData) {
       return <div style={{ textAlign: 'center', padding: 40 }}>{t('common.noData')}</div>;
@@ -795,8 +967,24 @@ const LiteTopicPage: React.FC = () => {
       <div style={{ padding: 0 }}>
         <PageHeader title={t('liteTopic.title')} />
         <Alert
-          message={t('liteTopic.notSupported')}
-          type="info"
+          message={t(
+            capabilityFailed ? 'liteTopic.capabilityCheckFailed' : 'liteTopic.notSupported',
+          )}
+          type={capabilityFailed ? 'error' : 'info'}
+          action={
+            capabilityFailed ? (
+              <Button
+                loading={capabilityRetrying}
+                disabled={capabilityRetrying}
+                onClick={() => {
+                  setCapabilityRetrying(true);
+                  setCapabilityRetryVersion((version) => version + 1);
+                }}
+              >
+                {t('common.retry')}
+              </Button>
+            ) : undefined
+          }
           showIcon
           icon={<Info size={16} />}
           style={{ marginTop: 16 }}
@@ -813,6 +1001,14 @@ const LiteTopicPage: React.FC = () => {
         title={t('liteTopic.title')}
         extra={
           <Space>
+            <Button
+              type="primary"
+              icon={<Plus size={14} />}
+              size="small"
+              onClick={() => navigate('/instance/topic', { state: { createType: 'LITE' } })}
+            >
+              {t('liteTopic.createParent')}
+            </Button>
             <Button
               icon={<DownloadSimple size={14} />}
               size="small"
@@ -884,6 +1080,7 @@ const LiteTopicPage: React.FC = () => {
       <Card variant="borderless" style={{ borderRadius: 8 }}>
         <Table
           columns={columns}
+          scroll={{ x: tableScrollX(columns) }}
           dataSource={filteredTopicList}
           rowKey={(record) => JSON.stringify([record.namespace, record.topicPattern])}
           loading={loading}
@@ -901,26 +1098,29 @@ const LiteTopicPage: React.FC = () => {
         />
       </Card>
 
-      {/* Session Detail Drawer */}
-      <Drawer
+      {/* Session Detail Modal */}
+      <Modal
         title={
           <span>
             <ClockCounterClockwise size={16} style={{ marginRight: 8, color: '#1677ff' }} />
             {t('liteTopic.sessionDetail')}
           </span>
         }
-        placement="right"
-        width={680}
-        open={sessionDrawerOpen}
-        onClose={() => {
+        width="min(680px, calc(100vw - 32px))"
+        open={sessionModalOpen}
+        onCancel={() => {
           sessionRequestId.current += 1;
-          setSessionDrawerOpen(false);
+          setSessionModalOpen(false);
           setSessionLoading(false);
           setSessionData(null);
           setAvailableSessionIds([]);
           setSelectedSessionId(undefined);
         }}
+        footer={null}
         destroyOnHidden
+        styles={{
+          body: { maxHeight: 'calc(100vh - 240px)', overflowY: 'auto', overflowX: 'hidden' },
+        }}
       >
         {availableSessionIds.length > 1 && (
           <Select
@@ -937,14 +1137,14 @@ const LiteTopicPage: React.FC = () => {
           />
         )}
         {renderSessionContent()}
-      </Drawer>
+      </Modal>
 
       {/* Extend TTL Modal */}
       <Modal
         title={t('liteTopic.extendTtlModalTitle')}
         open={extendTTLModalOpen}
         onOk={handleExtendTTL}
-        onCancel={() => setExtendTTLModalOpen(false)}
+        onCancel={closeExtendTTL}
         confirmLoading={extendTTLLoading}
         okText={t('common.confirm')}
         cancelText={t('common.cancel')}
@@ -982,6 +1182,51 @@ const LiteTopicPage: React.FC = () => {
               value={extendTTLForm.newTTL}
               onChange={(val) => setExtendTTLForm({ ...extendTTLForm, newTTL: val })}
               min={1}
+            />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Delete Lite parent Modal */}
+      <Modal
+        title={t('liteTopic.deleteModalTitle')}
+        open={deleteModalOpen}
+        onOk={handleDeleteParent}
+        onCancel={closeDelete}
+        confirmLoading={deleteLoading}
+        okText={t('liteTopic.deleteParent')}
+        okButtonProps={{ danger: true }}
+        cancelText={t('common.cancel')}
+        destroyOnHidden
+      >
+        <Form layout="vertical" style={{ marginTop: 16 }}>
+          <div style={{ marginBottom: 16 }}>
+            <div>{t('topic.liteDeleteWarning', { name: deleteTarget?.topicPattern || '' })}</div>
+            {deleteTarget?.topicCount != null && deleteTarget?.consumerCount != null && (
+              <div>
+                {t('topic.liteDeleteCounts', {
+                  topicCount: deleteTarget.topicCount,
+                  consumerCount: deleteTarget.consumerCount,
+                })}
+              </div>
+            )}
+            <div>{t('topic.liteDeleteGroupNote')}</div>
+          </div>
+          <Form.Item
+            label={t('liteTopic.instance')}
+            required
+            validateStatus={deleteInstanceId ? '' : 'error'}
+            help={deleteInstanceId ? undefined : t('liteTopic.instanceRequired')}
+          >
+            <Select
+              value={deleteInstanceId || undefined}
+              onChange={(val) => setDeleteInstanceId(val)}
+              loading={deleteInstancesLoading}
+              placeholder={t('liteTopic.instancePlaceholder')}
+              options={deleteInstanceOptions.map((instance) => ({
+                value: String(instance.name),
+                label: instance.name,
+              }))}
             />
           </Form.Item>
         </Form>

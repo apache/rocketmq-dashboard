@@ -17,6 +17,7 @@
 
 package org.apache.rocketmq.studio.instance.group;
 
+import org.apache.rocketmq.studio.common.exception.BusinessException;
 import org.apache.rocketmq.studio.WebMvcAuthTestSupport;
 
 import org.apache.rocketmq.studio.common.config.LegacyJackson2Config;
@@ -87,7 +88,7 @@ class ConsumerGroupControllerTest extends WebMvcAuthTestSupport {
     @Test
     void listConsumerGroupsPageShouldPassSelectedInstanceFiltersAndPaging() throws Exception {
         PageResult<ConsumerGroupVO> page = PageResult.of(List.of(), 3, 2, 20);
-        when(metadataService.listConsumerGroupsPage("instance-a", "cluster-a", "orders", 2, 20))
+        when(metadataService.listConsumerGroupsPage("instance-a", "cluster-a", "orders", null, 2, 20))
                 .thenReturn(page);
 
         mockMvc.perform(get("/api/groups/page")
@@ -101,24 +102,56 @@ class ConsumerGroupControllerTest extends WebMvcAuthTestSupport {
                 .andExpect(jsonPath("$.data.page").value(2))
                 .andExpect(jsonPath("$.data.size").value(20));
 
-        verify(metadataService).listConsumerGroupsPage("instance-a", "cluster-a", "orders", 2, 20);
+        verify(metadataService).listConsumerGroupsPage("instance-a", "cluster-a", "orders", null, 2, 20);
+    }
+
+    @Test
+    void listConsumerGroupsPageShouldPassTheSubscriptionModeFilter() throws Exception {
+        PageResult<ConsumerGroupVO> page = PageResult.of(List.of(), 1, 1, 20);
+        when(metadataService.listConsumerGroupsPage("instance-a", null, null, "Push", 1, 20))
+                .thenReturn(page);
+
+        mockMvc.perform(get("/api/groups/page")
+                        .param("instanceId", "instance-a")
+                        .param("subscriptionMode", "Push"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(1));
+
+        verify(metadataService).listConsumerGroupsPage("instance-a", null, null, "Push", 1, 20);
     }
 
     @Test
     void exportConsumerGroupsShouldPassViewFiltersAndSelectedNames() throws Exception {
-        when(metadataService.exportConsumerGroups("instance-a", "orders", "Pop",
+        when(metadataService.exportConsumerGroups("instance-a", "cluster-a", "orders", "Pop",
                 List.of("cg-a", "cg-b"))).thenReturn("\"Name\"\n\"cg-a\"");
 
         mockMvc.perform(get("/api/groups/export")
                         .param("instanceId", "instance-a")
+                        .param("clusterId", "cluster-a")
                         .param("search", "orders")
                         .param("subscriptionMode", "Pop")
                         .param("names", "cg-a, cg-b,cg-a"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data").value("\"Name\"\n\"cg-a\""));
 
-        verify(metadataService).exportConsumerGroups("instance-a", "orders", "Pop",
+        verify(metadataService).exportConsumerGroups("instance-a", "cluster-a", "orders", "Pop",
                 List.of("cg-a", "cg-b"));
+    }
+
+    @Test
+    void consumerGroupExportShouldHonorClusterFilter() throws Exception {
+        when(metadataService.exportConsumerGroups("instance-a", "cluster-a", "orders", null,
+                List.of())).thenReturn("\"Name\"\n\"group-a\"");
+
+        mockMvc.perform(get("/api/groups/export")
+                        .param("instanceId", "instance-a")
+                        .param("clusterId", "cluster-a")
+                        .param("search", "orders"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").value("\"Name\"\n\"group-a\""));
+
+        verify(metadataService).exportConsumerGroups("instance-a", "cluster-a", "orders", null,
+                List.of());
     }
 
     @Test
@@ -312,6 +345,28 @@ class ConsumerGroupControllerTest extends WebMvcAuthTestSupport {
                 .andExpect(jsonPath("$.data.threads[0].stackTrace[0]")
                         .value("org.apache.rocketmq.client.impl.consumer.ConsumeMessageConcurrentlyService.run"));
         verify(consumerDiagnosticsService).getConsumerStack("instance-a", "cg-orders", "client-1");
+    }
+
+    @Test
+    void consumerStackShouldSurfaceUnavailableDiagnosticsTest() throws Exception {
+        when(consumerDiagnosticsService.getConsumerStack("instance-a", "cg-orders", "client-1"))
+                .thenThrow(new BusinessException(502, "proxy query failed"));
+        mockMvc.perform(get("/api/groups/cg-orders/instances/client-1/stack")
+                        .param("instanceId", "instance-a"))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.code").value(502))
+                .andExpect(jsonPath("$.message").value("proxy query failed"));
+    }
+
+    @Test
+    void consumerStackShouldReportUnknownInstanceAsNotFoundTest() throws Exception {
+        when(consumerDiagnosticsService.getConsumerStack("gone", "cg-orders", "client-1"))
+                .thenThrow(new BusinessException(404, "Instance not found: gone"));
+        mockMvc.perform(get("/api/groups/cg-orders/instances/client-1/stack")
+                        .param("instanceId", "gone"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value(404))
+                .andExpect(jsonPath("$.message").value("Instance not found: gone"));
     }
 
     @Test

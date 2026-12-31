@@ -35,6 +35,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 @ExtendWith(MockitoExtension.class)
 class AlertSilenceServiceTest {
@@ -42,6 +44,26 @@ class AlertSilenceServiceTest {
     private AlertSilenceRepository repository;
     @Mock
     private OperationAuditService operationAuditService;
+
+    @Test
+    void createShouldRejectAnInstanceIdLongerThanItsColumnTest() {
+        AlertSilenceService service = new AlertSilenceService(repository, operationAuditService);
+        LocalDateTime start = LocalDateTime.of(2026, 8, 22, 9, 0);
+        CreateAlertSilenceDTO request = new CreateAlertSilenceDTO();
+        request.setDomain(AlertDomain.BUSINESS);
+        request.setInstanceId("i".repeat(129));
+        request.setStartsAt(start.atOffset(ZoneOffset.UTC));
+        request.setEndsAt(start.plusHours(1).atOffset(ZoneOffset.UTC));
+
+        // instance_id is VARCHAR(128); without the bound the insert failed with a data-too-long
+        // error that the API reported as a generic 500, and the operator believed the maintenance
+        // window existed.
+        assertThatThrownBy(() -> service.create(request))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("Silence instanceId must not exceed 128 characters")
+                .satisfies(error -> assertThat(((BusinessException) error).getCode()).isEqualTo(400));
+        org.mockito.Mockito.verify(repository, org.mockito.Mockito.never()).save(any());
+    }
 
     @Test
     void createsInstanceScopedSilenceAndMatchesOnlyItsScopeTest() {
@@ -260,6 +282,30 @@ class AlertSilenceServiceTest {
         assertThatThrownBy(() -> service.create(weekly))
                 .isInstanceOf(BusinessException.class)
                 .hasMessage("Weekly silence windows must not exceed 7 days");
+    }
+
+    @Test
+    void rejectsLabelKeysThatCollideAfterTrimmingBeforePersistenceTest() {
+        AlertSilenceService service = new AlertSilenceService(repository, operationAuditService);
+        CreateAlertSilenceDTO request = recurringRequest(AlertSilenceRecurrence.DAILY);
+        request.setLabels(Map.of("brokerName", "broker-a", " brokerName ", "broker-b"));
+        lenient().when(repository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        assertThatThrownBy(() -> service.create(request))
+                .isInstanceOf(BusinessException.class)
+                .hasMessage("Silence label keys must be unique after trimming");
+        verifyNoInteractions(repository, operationAuditService);
+    }
+
+    @Test
+    void preservesDistinctLabelsAndNormalizesTheirWhitespaceTest() {
+        AlertSilenceService service = new AlertSilenceService(repository, operationAuditService);
+        CreateAlertSilenceDTO request = recurringRequest(AlertSilenceRecurrence.DAILY);
+        request.setLabels(Map.of(" brokerName ", " broker-a ", "__proto__", "rack=one"));
+        when(repository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        assertThat(service.create(request).getLabels())
+                .containsExactlyInAnyOrderEntriesOf(Map.of("brokerName", "broker-a", "__proto__", "rack=one"));
     }
 
     private static CreateAlertSilenceDTO recurringRequest(AlertSilenceRecurrence recurrence) {

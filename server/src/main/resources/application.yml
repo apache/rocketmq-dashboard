@@ -1,3 +1,18 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 server:
   port: 8888
 
@@ -20,8 +35,8 @@ spring:
     username: ${STUDIO_ALERTING_SMTP_USERNAME:}
     password: ${STUDIO_ALERTING_SMTP_PASSWORD:}
     properties:
-      mail.smtp.auth: true
-      mail.smtp.starttls.enable: true
+      mail.smtp.auth: ${STUDIO_ALERTING_SMTP_AUTH:true}
+      mail.smtp.starttls.enable: ${STUDIO_ALERTING_SMTP_STARTTLS:true}
       mail.smtp.connectiontimeout: ${STUDIO_ALERTING_SMTP_CONNECTION_TIMEOUT:5000}
       mail.smtp.timeout: ${STUDIO_ALERTING_SMTP_READ_TIMEOUT:10000}
       mail.smtp.writetimeout: ${STUDIO_ALERTING_SMTP_WRITE_TIMEOUT:10000}
@@ -106,6 +121,9 @@ studio:
       bearer-token: ${STUDIO_METRICS_PROMETHEUS_BEARER_TOKEN:}
   rocketmq:
     namesrv-addr: ${STUDIO_ROCKETMQ_NAMESRV_ADDR:localhost:9876}
+  topic:
+    # Only surface the MIXED message type when the brokers run with enableMixedMessageType=true.
+    mixed-type-enabled: ${STUDIO_TOPIC_MIXED_TYPE_ENABLED:false}
   query-history:
     retention-days: 90
     cleanup-interval: PT24H
@@ -122,7 +140,7 @@ studio:
       workspace-dir: ${STUDIO_AI_CONVERSATION_WORKSPACE_DIR:/tmp/rocketmq-studio-ai}
       rmqctl-enabled: ${STUDIO_AI_RMQCTL_ENABLED:true}
       rmqctl-server-url: ${STUDIO_AI_RMQCTL_SERVER_URL:}
-      rmqctl-timeout: PT60S
+      rmqctl-timeout: ${STUDIO_AI_RMQCTL_TIMEOUT:PT60S}
   alerting:
     collection-interval: PT30S
     collection-parallelism: 4

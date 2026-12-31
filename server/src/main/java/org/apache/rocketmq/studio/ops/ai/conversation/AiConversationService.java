@@ -172,7 +172,11 @@ public class AiConversationService implements ApplicationRunner {
         conversation.setTitle(DEFAULT_TITLE);
         conversation.setOwner(StringUtils.hasText(owner) ? owner.trim() : "system");
         conversation.setEngine(config == null ? "" : config.normalizeEngine());
-        conversation.setModel(config == null || config.getModel() == null ? "" : config.getModel().trim());
+        String model = config == null || config.getModel() == null ? "" : config.getModel().trim();
+        // The row stores the id verbatim in VARCHAR(128); a longer configured value must not reach
+        // the insert, where MySQL would reject the row and the request would end as a 500.
+        LlmConfigService.requireStorableModel(model);
+        conversation.setModel(model);
         conversation.setMode(normalizeMode(mode));
         conversation.setInstanceId(StringUtils.hasText(instanceId) ? instanceId.trim() : null);
         conversation.setLastSeq(0);
@@ -320,11 +324,7 @@ public class AiConversationService implements ApplicationRunner {
                 runsReferencedBy(conversation.getId(), items));
     }
 
-    /**
-     * The run rows the page references, in first-appearance order. A conversation accumulates at
-     * most one run per turn, so filtering the conversation's full run list is cheaper than a
-     * per-page {@code WHERE id IN (...)} and keeps the repository port minimal.
-     */
+    /** The run rows referenced by this page, without loading the conversation's entire history. */
     private List<RmqAiRun> runsReferencedBy(Long conversationId, List<TimelineItem> items) {
         if (items.isEmpty()) {
             return List.of();
@@ -333,13 +333,7 @@ public class AiConversationService implements ApplicationRunner {
         for (TimelineItem item : items) {
             referenced.add(item.runId());
         }
-        List<RmqAiRun> runs = new ArrayList<>();
-        for (RmqAiRun run : runRepository.findByConversationId(conversationId)) {
-            if (referenced.contains(run.getId())) {
-                runs.add(run);
-            }
-        }
-        return runs;
+        return runRepository.findByConversationIdAndIds(conversationId, referenced);
     }
 
     /**
@@ -487,13 +481,45 @@ public class AiConversationService implements ApplicationRunner {
             if (ids.isEmpty()) {
                 break;
             }
-            int deleted = deleteCascade(ids);
+            List<Long> purgable = skipConversationsWithARunInFlight(ids);
+            if (purgable.isEmpty()) {
+                // A run may have started after the candidate query excluded busy conversations.
+                // Recheck before deleting; the next query skips these now-busy rows in SQL.
+                continue;
+            }
+            int deleted = deleteCascade(purgable);
             totalDeleted += deleted;
-            if (deleted < batchSize) {
+            // The page size says whether the backlog is gone, not the delete count: a full page can
+            // still yield fewer deletes than batchSize once the busy conversations are skipped, and
+            // stopping there would abandon the rest of the backlog for this pass.
+            if (ids.size() < batchSize) {
                 break;
             }
         }
         return totalDeleted;
+    }
+
+    /**
+     * Drops the ids that still have a run in flight. The on-request {@link #delete(Long, String)}
+     * stops that run before it removes anything, because the user asked for the conversation to go;
+     * retention has no such mandate, so a busy conversation is left for a later pass rather than
+     * having its rows and its workspace removed while a worker is still streaming into them.
+     *
+     * <p>One batch query for the whole page, not one {@code findActiveByConversationId} per id: a
+     * retention pass looks at up to {@code cleanup-batch-size} conversations per batch, so the N+1
+     * would be 500 SELECTs a pass at the default, for an answer one statement gives.
+     */
+    private List<Long> skipConversationsWithARunInFlight(List<Long> ids) {
+        Set<Long> busy = runRepository.findActiveConversationIds(ids);
+        List<Long> purgable = new ArrayList<>(ids.size());
+        for (Long id : ids) {
+            if (busy.contains(id)) {
+                log.info("skipping the retention purge of conversation {}: it has a run in flight", id);
+                continue;
+            }
+            purgable.add(id);
+        }
+        return purgable;
     }
 
     /**

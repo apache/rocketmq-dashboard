@@ -17,6 +17,7 @@
 
 import { API_BASE_URL } from '../config';
 import client, { handleSessionUnauthorized } from './client';
+import { currentSessionEpoch } from '../stores/authStorage';
 import { conversationMessagesPath, runStreamPath, type AiMessageRequest } from './aiConversations';
 import { LIVE_EVENT_TYPES, type ChatSseEvent } from './aiEvents';
 
@@ -102,7 +103,9 @@ export class AiStreamError extends Error {
 }
 
 function getEventBoundary(buffer: string): { index: number; length: number } | null {
-  const match = /\r\n\r\n|\n\n|\r\r/.exec(buffer);
+  // Each of the two line endings may independently be CRLF, LF, or CR. Do not split
+  // a single CRLF into two endings when looking for the blank line.
+  const match = /(?:\r\n|\r(?!\n)|\n){2}/.exec(buffer);
   return match ? { index: match.index, length: match[0].length } : null;
 }
 
@@ -270,15 +273,15 @@ async function consumeEventStream(
       if (done) break;
 
       buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > MAX_SSE_EVENT_CHARS && !getEventBoundary(buffer)) {
-        throw eventTooLargeError();
-      }
       let boundary = getEventBoundary(buffer);
       while (boundary) {
         const frame = buffer.slice(0, boundary.index);
         buffer = buffer.slice(boundary.index + boundary.length);
         if (dispatch(frame)) return;
         boundary = getEventBoundary(buffer);
+      }
+      if (buffer.length > MAX_SSE_EVENT_CHARS) {
+        throw eventTooLargeError();
       }
     }
 
@@ -331,6 +334,13 @@ function emitRunFrame(frame: string, handlers: RunStreamHandlers): boolean {
     );
   }
 
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new AiStreamError(
+      `Malformed AI stream event: ${describePayload(payload)}`,
+      'llm.stream.malformed_event',
+    );
+  }
+
   const event = parsed as ChatSseEvent;
   const type = (event as { type?: unknown }).type;
   if (typeof type !== 'string' || !LIVE_EVENT_TYPE_SET.has(type)) {
@@ -349,16 +359,23 @@ async function consumeRunStream(
   response: Response,
   handlers: RunStreamHandlers,
   label: string,
+  sessionEpoch: number,
 ): Promise<void> {
   if (response.status === 401) {
-    handleSessionUnauthorized();
+    handleSessionUnauthorized(sessionEpoch);
   }
   // A non-2xx body is a JSON `Result` envelope, not an event stream, so it is parsed before the
   // content-type guard gets a chance to complain about it.
   if (!response.ok) {
     throw await parseHttpError(response, label);
   }
-  assertEventStream(response);
+  try {
+    assertEventStream(response);
+  } catch (error) {
+    // No reader owns the body yet when the content-type check rejects it.
+    await response.body?.cancel().catch(() => undefined);
+    throw error;
+  }
   await consumeEventStream(
     response,
     (frame) => emitRunFrame(frame, handlers),
@@ -384,6 +401,7 @@ export async function openRunStream(
   handlers: RunStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
+  const sessionEpoch = currentSessionEpoch();
   const response = await fetch(`${API_BASE_URL}${conversationMessagesPath(conversationId)}`, {
     method: 'POST',
     credentials: 'include',
@@ -395,7 +413,7 @@ export async function openRunStream(
     signal,
   });
 
-  await consumeRunStream(response, handlers, 'AI message stream failed');
+  await consumeRunStream(response, handlers, 'AI message stream failed', sessionEpoch);
 }
 
 /**
@@ -411,6 +429,7 @@ export async function attachRunStream(
   handlers: RunStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
+  const sessionEpoch = currentSessionEpoch();
   const query = new URLSearchParams({ after: String(after) });
   const response = await fetch(`${API_BASE_URL}${runStreamPath(runId)}?${query.toString()}`, {
     method: 'GET',
@@ -421,7 +440,7 @@ export async function attachRunStream(
     signal,
   });
 
-  await consumeRunStream(response, handlers, 'AI run stream failed');
+  await consumeRunStream(response, handlers, 'AI run stream failed', sessionEpoch);
 }
 
 export async function listTools(instanceId?: string) {

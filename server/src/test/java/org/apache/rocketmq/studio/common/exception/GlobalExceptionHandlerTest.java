@@ -93,6 +93,15 @@ class GlobalExceptionHandlerTest {
     }
 
     @Test
+    void methodNotAllowedKeepsTheAllowHeader() throws Exception {
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .post("/test/business/400"))
+                .andExpect(status().isMethodNotAllowed())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers
+                        .header().string(org.springframework.http.HttpHeaders.ALLOW, "GET"));
+    }
+
+    @Test
     void unacceptableResponseMediaTypeReturns406WithEnvelopeInsteadOf500() throws Exception {
         mockMvc.perform(get("/test/not-acceptable"))
                 .andExpect(status().isNotAcceptable())
@@ -118,4 +127,12 @@ class GlobalExceptionHandlerTest {
             throw new HttpMediaTypeNotAcceptableException(List.of(MediaType.APPLICATION_JSON));
         }
     }
+    @Test
+    void preservesBusinessRejectionWithoutPromotingItToGatewayFailureTest() throws Exception {
+        mockMvc.perform(get("/test/business/422"))
+                .andExpect(status().is(422))
+                .andExpect(jsonPath("$.code").value(422))
+                .andExpect(jsonPath("$.message").value("failure-422"));
+    }
+
 }

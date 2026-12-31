@@ -19,6 +19,8 @@ package org.apache.rocketmq.studio.ops.ai;
 
 import org.springframework.util.StringUtils;
 
+import org.apache.rocketmq.studio.common.exception.BusinessException;
+import org.apache.rocketmq.studio.common.util.TextBounds;
 import org.apache.rocketmq.studio.common.util.UrlHostGuard;
 import org.apache.rocketmq.studio.settings.GeneralSettingsVO;
 import org.apache.rocketmq.studio.settings.SettingsService;
@@ -46,6 +48,15 @@ public class LlmConfigService {
     private static final int DEFAULT_MAX_TOKENS = 4096;
     private static final double DEFAULT_TEMPERATURE = 0.7;
     private static final int MAX_TOKENS_LIMIT = 200_000;
+
+    /**
+     * The model id is written verbatim into {@code rmq_ai_conversation.model} and
+     * {@code rmq_ai_run.model}, both {@code VARCHAR(128)}, and the run request's own override is
+     * bounded to the same length ({@code AiMessageDTO.model}). A longer configured id has to be
+     * refused here — and again where a record copies it — because the database would otherwise
+     * answer the first message of the conversation with a 500.
+     */
+    static final int MAX_MODEL_CHARS = 128;
     private static final Map<String, List<LlmModelItemVO>> PROVIDER_MODELS = Map.of(
             OPENAI, List.of(
                     new LlmModelItemVO("gpt-5.6-sol", "GPT-5.6 Sol"),
@@ -56,6 +67,8 @@ public class LlmConfigService {
                     new LlmModelItemVO("gpt-5.6-terra", "GPT-5.6 Terra"),
                     new LlmModelItemVO("gpt-5.6-luna", "GPT-5.6 Luna")),
             ANTHROPIC, List.of(
+                    new LlmModelItemVO("qwen4-max", "qwen4-max"),
+                    new LlmModelItemVO("qwen3.8-max", "qwen3.8-max"),
                     new LlmModelItemVO("claude-fable-5", "Claude Fable 5"),
                     new LlmModelItemVO("claude-opus-5", "Claude Opus 5"),
                     new LlmModelItemVO("claude-opus-4-8", "Claude Opus 4.8"),
@@ -64,9 +77,13 @@ public class LlmConfigService {
                     new LlmModelItemVO("claude-sonnet-4-6", "Claude Sonnet 4.6"),
                     new LlmModelItemVO("claude-haiku-4-5", "Claude Haiku 4.5")),
             "deepseek", List.of(
+                    new LlmModelItemVO("deepseek-v4-pro", "deepseek-v4-pro"),
+                    new LlmModelItemVO("deepseek-v4-flash", "deepseek-v4-flash"),
                     new LlmModelItemVO("deepseek-chat", "DeepSeek Chat"),
                     new LlmModelItemVO("deepseek-reasoner", "DeepSeek Reasoner")),
             "tongyi", List.of(
+                    new LlmModelItemVO("qwen4-max", "qwen4-max"),
+                    new LlmModelItemVO("qwen4-plus", "qwen4-plus"),
                     new LlmModelItemVO("qwen3.8-max", "qwen3.8-max"),
                     new LlmModelItemVO("qwen3.7-max", "qwen3.7-max"),
                     new LlmModelItemVO("qwen3.7-plus", "qwen3.7-plus"),
@@ -109,7 +126,10 @@ public class LlmConfigService {
     public synchronized void saveConfig(LlmConfigVO config) {
         settingsService.updateGeneralSettings(current -> {
             LlmConfigVO normalized = normalizeWithStoredApiKey(config, current);
-            LlmOperationResultVO validation = validate(normalized);
+            // Saving honours an explicit clear of the stored API key: the configuration is
+            // persisted in a not-ready state until a new key is provided, while the connection
+            // test below keeps requiring a usable key.
+            LlmOperationResultVO validation = validate(normalized, !normalized.isClearApiKey());
             if (validation.getStatus() != 0) {
                 throw new LlmGatewayException(400, validation.getCode(), validation.getErrMsg(), validation.getHint());
             }
@@ -176,6 +196,10 @@ public class LlmConfigService {
     }
 
     private LlmOperationResultVO validate(LlmConfigVO normalized) {
+        return validate(normalized, true);
+    }
+
+    private LlmOperationResultVO validate(LlmConfigVO normalized, boolean enforceApiKeyRequirement) {
         String provider = normalized.getProvider();
         if (!isValidApiBase(normalized.getApiBase())) {
             return LlmOperationResultVO.failure(
@@ -198,7 +222,7 @@ public class LlmConfigService {
         }
         boolean keyRequired = !"ollama".equals(provider)
                 && LlmConfigVO.ENGINE_HTTP.equalsIgnoreCase(normalized.normalizeEngine());
-        if (keyRequired && !StringUtils.hasText(normalized.getApiKey())) {
+        if (enforceApiKeyRequirement && keyRequired && !StringUtils.hasText(normalized.getApiKey())) {
             return LlmOperationResultVO.failure(
                     "llm.config.missing_api_key",
                     "LLM API key is required",
@@ -216,7 +240,29 @@ public class LlmConfigService {
                     "LLM model is required",
                     "Select or enter a model before testing the connection.");
         }
+        if (TextBounds.codePointCount(normalized.getModel().trim()) > MAX_MODEL_CHARS) {
+            return LlmOperationResultVO.failure(
+                    "llm.config.invalid_model",
+                    "LLM model is too long",
+                    "Use a model id of at most " + MAX_MODEL_CHARS
+                            + " characters: the conversation and run records store it verbatim.");
+        }
         return LlmOperationResultVO.success("Configuration accepted");
+    }
+
+    /**
+     * Refuses a model id the AI record columns cannot hold.
+     *
+     * @throws BusinessException 400 when {@code model} is longer than {@link #MAX_MODEL_CHARS}
+     *     code points. The callers store the value in {@code VARCHAR(128)} columns, where MySQL
+     *     rejects the row and the request would end as a 500; failing here names the field the
+     *     operator has to shorten instead.
+     */
+    public static void requireStorableModel(String model) {
+        if (TextBounds.codePointCount(model == null ? null : model.trim()) > MAX_MODEL_CHARS) {
+            throw new BusinessException(400, "The LLM model is longer than the " + MAX_MODEL_CHARS
+                    + " characters a conversation or run record stores; shorten the model id in the AI settings.");
+        }
     }
 
     public LlmModelsResultVO listModels() {
@@ -359,17 +405,7 @@ public class LlmConfigService {
     }
 
     private String normalizeApiBase(String apiBase) {
-        String normalized = apiBase.trim();
-        while (normalized.endsWith("/")) {
-            normalized = normalized.substring(0, normalized.length() - 1);
-        }
-        if (normalized.endsWith(CHAT_COMPLETIONS_PATH)) {
-            normalized = normalized.substring(0, normalized.length() - CHAT_COMPLETIONS_PATH.length());
-            while (normalized.endsWith("/")) {
-                normalized = normalized.substring(0, normalized.length() - 1);
-            }
-        }
-        return normalized;
+        return LlmApiBase.normalize(apiBase);
     }
 
     private boolean isValidApiBase(String apiBase) {
@@ -377,7 +413,7 @@ public class LlmConfigService {
             URI uri = new URI(apiBase);
             String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
             if (!("http".equals(scheme) || "https".equals(scheme)) || !StringUtils.hasText(uri.getHost())
-                    || apiBase.endsWith(CHAT_COMPLETIONS_PATH)) {
+                    || uri.getRawPath().endsWith(CHAT_COMPLETIONS_PATH)) {
                 return false;
             }
             // SSRF guard on both the save and test paths (validate() runs for each). Loopback is

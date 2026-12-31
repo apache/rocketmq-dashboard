@@ -1,9 +1,19 @@
 /*
-Licensed to the Apache Software Foundation (ASF) under one or more
-contributor license agreements.  See the NOTICE file distributed with
-this work for additional information regarding copyright ownership.
-The ASF licenses this file to You under the Apache License, Version 2.0.
-*/
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package org.apache.rocketmq.studio.ops.alert;
 
 import org.apache.rocketmq.studio.common.domain.enums.AlertLevel;
@@ -40,6 +50,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -173,7 +184,7 @@ class NotificationOutboxServiceTest {
             when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                     .thenReturn(List.of(row));
             when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                    any(LocalDateTime.class), anyString())).thenReturn(0);
+                    any(LocalDateTime.class), anyString(), anyInt())).thenReturn(0);
 
             new NotificationOutboxService(mapper, mock(SettingsRepository.class), mock(AlertSilenceService.class),
                     mock(AlertRepository.class), mock(OperationAuditService.class)).dispatch();
@@ -241,7 +252,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         LocalDateTime silenceEndsAt = LocalDateTime.now().plusHours(1);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L).ruleId(4L)
                 .domain(AlertDomain.BUSINESS).instanceId("local").build()));
@@ -252,6 +263,34 @@ class NotificationOutboxServiceTest {
 
         verify(mapper).update(any(), any());
         verify(audit, never()).record(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void dropsThePendingDeliveryWhenTheAlertWasAlreadyAcknowledgedTest() {
+        RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
+        AlertSilenceService silences = mock(AlertSilenceService.class);
+        AlertRepository alerts = mock(AlertRepository.class);
+        OperationAuditService audit = mock(OperationAuditService.class);
+        RmqAlertNotificationOutbox row = new RmqAlertNotificationOutbox();
+        row.setId(8L);
+        row.setAlertId(9L);
+        row.setChannel("dingtalk");
+        row.setStatus("SENDING");
+        row.setAttemptCount(0);
+        when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
+                .thenReturn(List.of(row));
+        when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
+        when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
+                .ruleId(4L).domain(AlertDomain.BUSINESS).instanceId("local").acknowledged(true).build()));
+
+        new NotificationOutboxService(mapper, mock(SettingsRepository.class), silences, alerts, audit).dispatch();
+
+        // The queued reminder for an acknowledged alert must never reach the operator's webhook.
+        verify(mapper).deleteById(8L);
+        verify(audit).record("DELIVER_ALERT_NOTIFICATION", "ALERT_NOTIFICATION", "8", null,
+                "alertId=9, channel=dingtalk", "SKIPPED", "alert acknowledged before delivery");
+        verify(mapper, never()).update(any(), any());
     }
 
     @Test
@@ -272,7 +311,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.update(any(), any())).thenReturn(1);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                 .level(AlertLevel.warning).title("Lag").description("high").instanceId("local")
@@ -316,7 +355,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.update(any(), any())).thenReturn(1);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                 .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
@@ -331,8 +370,10 @@ class NotificationOutboxServiceTest {
         server.verify();
         // A char-based cut would keep the high surrogate on its own, so the audit entry - and the
         // last_error the delivery page renders - would show a replacement character instead.
+        // The audit result vocabulary is SUCCESS/FAILED/PARTIAL: a retry-wait attempt is a failed
+        // attempt whose retry is carried by the operation name, not by a fourth result word.
         verify(audit).record("RETRY_ALERT_NOTIFICATION", "ALERT_NOTIFICATION", "8", null,
-                "alertId=9, channel=dingtalk", "RETRYING",
+                "alertId=9, channel=dingtalk", "FAILED",
                 prefix + "x".repeat(999 - prefix.length()) + "\uD83D\uDE00");
     }
 
@@ -353,7 +394,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.update(any(), any())).thenReturn(1);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                 .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
@@ -367,7 +408,7 @@ class NotificationOutboxServiceTest {
 
         server.verify();
         verify(audit).record("RETRY_ALERT_NOTIFICATION", "ALERT_NOTIFICATION", "8", null,
-                "alertId=9, channel=dingtalk", "RETRYING",
+                "alertId=9, channel=dingtalk", "FAILED",
                 "DingTalk rejected webhook: keywords not in content");
     }
 
@@ -388,7 +429,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.update(any(), any())).thenReturn(1);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                 .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
@@ -416,7 +457,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.update(any(), any())).thenReturn(1);
         AlertRepository alerts = mock(AlertRepository.class);
         OperationAuditService audit = mock(OperationAuditService.class);
@@ -427,7 +468,7 @@ class NotificationOutboxServiceTest {
 
         verify(mapper).update(any(), argThat(wrapper -> wrapper != null));
         verify(audit).record("RETRY_ALERT_NOTIFICATION", "ALERT_NOTIFICATION", "8", null,
-                "alertId=9, channel=dingtalk", "RETRYING", "No configured dingtalk webhook");
+                "alertId=9, channel=dingtalk", "FAILED", "No configured dingtalk webhook");
     }
 
     @Test
@@ -446,7 +487,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.update(any(), any())).thenReturn(1);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                 .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
@@ -464,6 +505,108 @@ class NotificationOutboxServiceTest {
     }
 
     @Test
+    void emailSubjectStaysOnOneLineForAMultiLineAlertTitleTest() {
+        RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
+        SettingsRepository settings = mock(SettingsRepository.class);
+        AlertRepository alerts = mock(AlertRepository.class);
+        OperationAuditService audit = mock(OperationAuditService.class);
+        JavaMailSender mailSender = mock(JavaMailSender.class);
+        RmqAlertNotificationOutbox row = new RmqAlertNotificationOutbox();
+        row.setId(20L);
+        row.setAlertId(9L);
+        row.setChannel("email");
+        row.setStatus("PENDING");
+        row.setAttemptCount(0);
+        when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
+                .thenReturn(List.of(row));
+        when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
+        when(mapper.update(any(), any())).thenReturn(1);
+        // The alert title is the rule's name verbatim (NativeAlertProcessor), and no rule-name
+        // constraint keeps it to one line, so a REST caller can store a name with a line break.
+        when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
+                .level(AlertLevel.warning).title("High lag\nBcc: attacker@example.com")
+                .description("high").instanceId("local").build()));
+        when(settings.loadGeneralSettings()).thenReturn(GeneralSettingsVO.builder()
+                .emailRecipients("ops@example.com").build());
+
+        new NotificationOutboxService(mapper, settings, mock(AlertSilenceService.class), alerts, audit,
+                new RestTemplate(), () -> mailSender).dispatch();
+
+        // A message subject is one header line. Keeping the line break makes MimeMessage write
+        // "Subject: [RocketMQ Studio] High lag\r\n Bcc: attacker@example.com", so the rest of the
+        // rule name lands in the header as a folded continuation instead of the subject text.
+        verify(mailSender).send(argThat((SimpleMailMessage message) -> message.getSubject() != null
+                && !message.getSubject().contains("\n")
+                && !message.getSubject().contains("\r")
+                && message.getSubject().startsWith("[RocketMQ Studio] High lag")));
+    }
+
+    @Test
+    void dispatchesEmailWithQuotedDisplayNameRecipientsTest() {
+        RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
+        SettingsRepository settings = mock(SettingsRepository.class);
+        AlertRepository alerts = mock(AlertRepository.class);
+        OperationAuditService audit = mock(OperationAuditService.class);
+        JavaMailSender mailSender = mock(JavaMailSender.class);
+        RmqAlertNotificationOutbox row = new RmqAlertNotificationOutbox();
+        row.setId(18L);
+        row.setAlertId(9L);
+        row.setChannel("email");
+        row.setStatus("PENDING");
+        row.setAttemptCount(0);
+        when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
+                .thenReturn(List.of(row));
+        when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
+        when(mapper.update(any(), any())).thenReturn(1);
+        when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
+                .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
+        when(settings.loadGeneralSettings()).thenReturn(GeneralSettingsVO.builder()
+                .emailRecipients("\"Doe, John\" <john@example.com>, ops@example.com").build());
+
+        new NotificationOutboxService(mapper, settings, mock(AlertSilenceService.class), alerts, audit,
+                new RestTemplate(), () -> mailSender).dispatch();
+
+        // A comma inside a quoted display name is not a separator: the
+        // delivery must reach both configured recipients, not fail parsing.
+        verify(mailSender).send(argThat((SimpleMailMessage message) -> message.getTo() != null
+                && Arrays.equals(message.getTo(), new String[] {"john@example.com", "ops@example.com"})));
+    }
+
+    @Test
+    void dispatchesEmailToSemicolonSeparatedRecipientsTest() {
+        RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
+        SettingsRepository settings = mock(SettingsRepository.class);
+        AlertRepository alerts = mock(AlertRepository.class);
+        OperationAuditService audit = mock(OperationAuditService.class);
+        JavaMailSender mailSender = mock(JavaMailSender.class);
+        RmqAlertNotificationOutbox row = new RmqAlertNotificationOutbox();
+        row.setId(19L);
+        row.setAlertId(9L);
+        row.setChannel("email");
+        row.setStatus("PENDING");
+        row.setAttemptCount(0);
+        when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
+                .thenReturn(List.of(row));
+        when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
+        when(mapper.update(any(), any())).thenReturn(1);
+        when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
+                .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
+        when(settings.loadGeneralSettings()).thenReturn(GeneralSettingsVO.builder()
+                .emailRecipients("ops@example.com; \"Night; Shift\" <night@example.com>").build());
+
+        new NotificationOutboxService(mapper, settings, mock(AlertSilenceService.class), alerts, audit,
+                new RestTemplate(), () -> mailSender).dispatch();
+
+        // The legacy semicolon separator keeps working, including inside a
+        // quoted display name.
+        verify(mailSender).send(argThat((SimpleMailMessage message) -> message.getTo() != null
+                && Arrays.equals(message.getTo(), new String[] {"ops@example.com", "night@example.com"})));
+    }
+
+    @Test
     void reclaimsAStaleSendingDeliveryTest() {
         RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
         RmqAlertNotificationOutbox row = new RmqAlertNotificationOutbox();
@@ -475,13 +618,13 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(0);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(0);
 
         new NotificationOutboxService(mapper, mock(SettingsRepository.class), mock(AlertSilenceService.class),
                 mock(AlertRepository.class), mock(OperationAuditService.class)).dispatch();
 
         verify(mapper).claimForDispatch(org.mockito.ArgumentMatchers.eq(8L), any(LocalDateTime.class),
-                any(LocalDateTime.class), any(LocalDateTime.class), anyString());
+                any(LocalDateTime.class), any(LocalDateTime.class), anyString(), eq(0));
     }
 
     @Test
@@ -592,6 +735,27 @@ class NotificationOutboxServiceTest {
     }
 
     @Test
+    void bulkRetryKeepsTheOutcomeOfEarlierDeliveriesWhenALaterOneFailsUnexpectedlyTest() {
+        RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
+        RmqAlertNotificationOutbox failed = new RmqAlertNotificationOutbox();
+        failed.setId(8L);
+        failed.setStatus(NotificationOutboxStatus.FAILED.name());
+        when(mapper.selectById(8L)).thenReturn(failed);
+        when(mapper.update(org.mockito.ArgumentMatchers.isNull(), any(UpdateWrapper.class))).thenReturn(1);
+        when(mapper.selectById(9L))
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("db down"));
+
+        NotificationDeliveryBulkRetryResult result = new NotificationOutboxService(mapper,
+                mock(SettingsRepository.class), mock(AlertSilenceService.class), mock(AlertRepository.class),
+                mock(OperationAuditService.class)).retryFailedDeliveries(List.of(8L, 9L));
+
+        // Delivery 8 was already committed as PENDING; a database failure on 9 must not turn the
+        // whole request into an error that hides that.
+        assertThat(result.getSucceededIds()).containsExactly(8L);
+        assertThat(result.getFailures()).containsKey(9L);
+    }
+
+    @Test
     void bulkRetryRejectsNullIdsBeforeRetryingAnyDeliveryTest() {
         RmqAlertNotificationOutboxMapper mapper = mock(RmqAlertNotificationOutboxMapper.class);
         NotificationOutboxService service = new NotificationOutboxService(mapper,
@@ -632,7 +796,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.renewClaim(eq(8L), anyString(), any(LocalDateTime.class))).thenReturn(1);
         when(mapper.update(any(), any())).thenReturn(1);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
@@ -702,7 +866,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.update(any(), any())).thenReturn(1);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                 .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
@@ -753,7 +917,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.renewClaim(eq(8L), anyString(), any(LocalDateTime.class))).thenReturn(0);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                 .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
@@ -810,7 +974,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.update(any(), any())).thenReturn(1);
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                 .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
@@ -852,7 +1016,7 @@ class NotificationOutboxServiceTest {
         when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                 .thenReturn(List.of(row));
         when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                any(LocalDateTime.class), anyString())).thenReturn(1);
+                any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
         when(mapper.update(any(), any())).thenThrow(new IllegalStateException("outbox database unavailable"));
         when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                 .level(AlertLevel.warning).title("Lag").description("high").instanceId("local").build()));
@@ -950,7 +1114,7 @@ class NotificationOutboxServiceTest {
             when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                     .thenReturn(List.of(row));
             when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                    any(LocalDateTime.class), anyString())).thenReturn(1);
+                    any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
             when(mapper.update(any(), any())).thenReturn(1);
             when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L)
                     .level(AlertLevel.warning).title("Lag").description("high").instanceId("local")
@@ -987,7 +1151,7 @@ class NotificationOutboxServiceTest {
             when(mapper.findDispatchable(any(LocalDateTime.class), any(LocalDateTime.class), any(Integer.class)))
                     .thenReturn(List.of(row));
             when(mapper.claimForDispatch(any(), any(LocalDateTime.class), any(LocalDateTime.class),
-                    any(LocalDateTime.class), anyString())).thenReturn(1);
+                    any(LocalDateTime.class), anyString(), anyInt())).thenReturn(1);
             when(mapper.update(any(), any())).thenReturn(1);
             AlertRepository alerts = mock(AlertRepository.class);
             when(alerts.findAlertById(9L)).thenReturn(Optional.of(SystemAlertVO.builder().id(9L).build()));

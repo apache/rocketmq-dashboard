@@ -148,7 +148,9 @@ func (p *stdioProxy) run(ctx context.Context) error {
 		// Keep handling responses, server notifications and cancellation while a
 		// handshake message is in flight; ordinary calls may run concurrently once
 		// the initialized notification has been sent successfully.
-		if !p.ready && p.activeCalls > 0 {
+		// At capacity, defer stdin instead of blocking the loop on a call slot;
+		// notifications, results and cancellation must still be serviced.
+		if p.activeCalls >= maxConcurrentCalls || (!p.ready && p.activeCalls > 0) {
 			events = nil
 		}
 		select {
@@ -276,7 +278,7 @@ func sendMessage(
 
 func writeStdioError(out io.Writer, errOut io.Writer, requestLine string, callErr error) {
 	requestID := extractRequestID([]byte(requestLine))
-	fmt.Fprintln(errOut, "mcp stdio proxy call failed:", safeStdioDiagnostic(callErr.Error()))
+	fmt.Fprintln(errOut, "mcp stdio proxy call failed:", safeStdioDiagnostic(safeTerminalDiagnostic(callErr.Error())))
 	if requestID == nil {
 		return
 	}
@@ -365,6 +367,20 @@ func safeDiagnosticText(text string) string {
 			return character
 		}
 	}, text)
+}
+
+// safeTerminalDiagnostic keeps the existing whitespace normalization and makes
+// other ASCII controls visible at terminal boundaries, leaving structured values alone.
+func safeTerminalDiagnostic(text string) string {
+	var diagnostic strings.Builder
+	for _, character := range safeDiagnosticText(text) {
+		if character < 0x20 || character == 0x7f {
+			fmt.Fprintf(&diagnostic, "\\x%02x", character)
+		} else {
+			diagnostic.WriteRune(character)
+		}
+	}
+	return diagnostic.String()
 }
 
 func extractRequestID(payload []byte) any {

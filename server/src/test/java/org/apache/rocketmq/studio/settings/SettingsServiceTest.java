@@ -25,6 +25,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpHeaders;
@@ -32,9 +35,15 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.http.client.ClientHttpRequestFactory;
+import org.springframework.mock.http.client.MockClientHttpResponse;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.client.RestClient;
 
+import java.io.ByteArrayInputStream;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
@@ -48,6 +57,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -55,6 +67,7 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withException;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 @ExtendWith(MockitoExtension.class)
@@ -62,6 +75,7 @@ class SettingsServiceTest {
 
     private static final String PROMETHEUS_BASE_URL = "http://192.0.2.1:9090";
     private static final String PROMETHEUS_QUERY_URL = PROMETHEUS_BASE_URL + "/api/v1/query?query=up";
+    private static final String VICTORIA_QUERY_URL = PROMETHEUS_BASE_URL + "/select/0/prometheus/api/v1/query?query=up";
     private static final String VICTORIA_METRICS_QUERY_URL =
             PROMETHEUS_BASE_URL + "/select/0/prometheus/api/v1/query?query=up";
     private static final String MIMIR_QUERY_URL =
@@ -185,6 +199,25 @@ class SettingsServiceTest {
     }
 
     @Test
+    void saveGeneralSettingsShouldPreserveSessionIdleTimeoutWhenOmittedTest() {
+        // Clients written before the field existed keep sending replacements without it;
+        // their saves must not silently reset a configured idle deadline to the default.
+        GeneralSettingsVO existing = GeneralSettingsVO.builder()
+                .sessionIdleTimeout(15)
+                .build();
+        GeneralSettingsVO update = GeneralSettingsVO.builder()
+                .theme("light")
+                .sessionTimeout(60)
+                .build();
+        when(settingsRepository.loadGeneralSettings()).thenReturn(existing);
+
+        settingsService.saveGeneralSettings(update);
+
+        assertThat(update.getSessionIdleTimeout()).isEqualTo(15);
+        verify(settingsRepository).saveGeneralSettings(update);
+    }
+
+    @Test
     void saveGeneralSettingsShouldRejectMetadataLlmBaseUrlBeforePersistingTest() {
         GeneralSettingsVO update = GeneralSettingsVO.builder()
                 .baseUrl("http://169.254.169.254/latest/meta-data")
@@ -288,6 +321,51 @@ class SettingsServiceTest {
         verify(settingsRepository).saveGeneralSettings(update);
         verify(operationAuditService).record("UPDATE_SETTINGS", "SETTINGS", "general",
                 null, "General settings updated", "SUCCESS", null);
+    }
+
+    @Test
+    void saveGeneralSettingsShouldKeepExistingWebhooksWhenTheRedactedMarkerIsEchoedTest() {
+        // A reader session reads the settings through the non-admin redaction and every save
+        // echoes what it loaded, so the write side must recognise the marker it emitted.
+        GeneralSettingsVO existing = GeneralSettingsVO.builder()
+                .dingtalkWebhook("https://oapi.dingtalk.com/robot/send?access_token=secret")
+                .smsWebhook("https://sms.example.test/notify")
+                .build();
+        GeneralSettingsVO update = GeneralSettingsVO.builder()
+                .theme("light")
+                .dingtalkWebhook("******")
+                .smsWebhook("******")
+                .build();
+        when(settingsRepository.loadGeneralSettings()).thenReturn(existing);
+
+        settingsService.saveGeneralSettings(update);
+
+        assertThat(update.getDingtalkWebhook())
+                .isEqualTo("https://oapi.dingtalk.com/robot/send?access_token=secret");
+        assertThat(update.getSmsWebhook()).isEqualTo("https://sms.example.test/notify");
+        verify(settingsRepository).saveGeneralSettings(update);
+    }
+
+    @Test
+    void saveGeneralSettingsShouldReplaceAWebhookThatWasActuallyRetypedTest() {
+        GeneralSettingsVO existing = GeneralSettingsVO.builder()
+                .dingtalkWebhook("https://oapi.dingtalk.com/robot/send?access_token=old")
+                .smsWebhook("https://sms.example.test/old")
+                .build();
+        GeneralSettingsVO update = GeneralSettingsVO.builder()
+                .theme("light")
+                .dingtalkWebhook("https://oapi.dingtalk.com/robot/send?access_token=new")
+                .smsWebhook("")
+                .build();
+        when(settingsRepository.loadGeneralSettings()).thenReturn(existing);
+
+        settingsService.saveGeneralSettings(update);
+
+        assertThat(update.getDingtalkWebhook())
+                .isEqualTo("https://oapi.dingtalk.com/robot/send?access_token=new");
+        // Clearing a webhook by blanking the field stays a legitimate edit.
+        assertThat(update.getSmsWebhook()).isEmpty();
+        verify(settingsRepository).saveGeneralSettings(update);
     }
 
     @Test
@@ -507,6 +585,25 @@ class SettingsServiceTest {
                 .isEqualTo(400);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"", "?tenant=a%2Fb+%26", "?route=/", "?tenant=a%2Fb#settings"})
+    void connectionShouldPreserveEncodedBasePathAndQueryTest(String suffix) {
+        int fragmentIndex = suffix.indexOf('#');
+        String query = fragmentIndex < 0 ? suffix : suffix.substring(0, fragmentIndex);
+        String fragment = fragmentIndex < 0 ? "" : suffix.substring(fragmentIndex);
+        String expectedUrl = PROMETHEUS_BASE_URL + "/tenant%20one/api/v1/query"
+                + (query.isEmpty() ? "?" : query + "&") + "query=up" + fragment;
+        prometheusServer.expect(requestTo(expectedUrl))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess(PROMETHEUS_SUCCESS_BODY, MediaType.APPLICATION_JSON));
+        DataSourceTestDTO request = DataSourceTestDTO.builder()
+                .url(PROMETHEUS_BASE_URL + "/tenant%20one/" + suffix)
+                .type("Prometheus")
+                .build();
+
+        assertThat(settingsService.testDataSource(request).isSuccess()).isTrue();
+    }
+
     @Test
     void connectionShouldQueryPrometheusEndpointTest() {
         prometheusServer.expect(requestTo(PROMETHEUS_QUERY_URL))
@@ -521,6 +618,110 @@ class SettingsServiceTest {
 
         assertThat(result.isSuccess()).isTrue();
         assertThat(result.getMessage()).isEqualTo("Connection successful");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "victoria_metrics", " VICTORIA_METRICS ", "victoria-metrics", "VictoriaMetrics",
+        "Victoria Metrics", "victoria"})
+    void connectionShouldResolveVictoriaMetricsAliasesToItsOwnQueryPathTest(String type) {
+        // The DTO accepts every alias spelling of VictoriaMetrics, including the bare "victoria"
+        // short form; the probe must reach VictoriaMetrics' own query path for all of them rather
+        // than fall back to Prometheus'.
+        prometheusServer.expect(requestTo(VICTORIA_QUERY_URL))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withSuccess(PROMETHEUS_SUCCESS_BODY, MediaType.APPLICATION_JSON));
+        DataSourceTestDTO request = DataSourceTestDTO.builder()
+                .url(PROMETHEUS_BASE_URL)
+                .type(type)
+                .build();
+
+        DataSourceTestResultVO result = settingsService.testDataSource(request);
+
+        assertThat(result.isSuccess()).isTrue();
+        assertThat(result.getMessage()).isEqualTo("Connection successful");
+    }
+
+    @Test
+    void connectionShouldStillRejectUnknownDataSourceTypesTest() {
+        DataSourceTestDTO request = DataSourceTestDTO.builder()
+                .url(PROMETHEUS_BASE_URL)
+                .type("grafana-metrics")
+                .build();
+
+        DataSourceTestResultVO result = settingsService.testDataSource(request);
+
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.getMessage()).contains("Unsupported data source type: grafana-metrics");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"200,false", "200,true", "422,false", "422,true", "500,false"})
+    void connectionShouldBoundSuccessAndErrorBodiesTest(int status, boolean declaredLength) {
+        int limit = 5 * 1024 * 1024;
+        byte[] oversizedJson = (PROMETHEUS_SUCCESS_BODY + " ".repeat(limit + 1))
+                .getBytes(StandardCharsets.UTF_8);
+        ByteArrayInputStream body = new ByteArrayInputStream(oversizedJson);
+        MockClientHttpResponse response = spy(new MockClientHttpResponse(body, HttpStatus.valueOf(status)));
+        response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+        if (declaredLength) {
+            response.getHeaders().setContentLength(oversizedJson.length);
+        }
+        prometheusServer.expect(requestTo(PROMETHEUS_QUERY_URL)).andRespond(request -> response);
+
+        DataSourceTestResultVO result = settingsService.testDataSource(DataSourceTestDTO.builder()
+                .url(PROMETHEUS_BASE_URL).type("Prometheus").build());
+
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.getMessage()).isEqualTo("Prometheus response body exceeds " + limit + " bytes");
+        assertThat(body.available()).isEqualTo(declaredLength ? oversizedJson.length
+                : oversizedJson.length - limit - 1);
+        verify(response, atLeastOnce()).close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {200, 422})
+    void connectionShouldParseBodiesExactlyAtTheLimitTest(int status) {
+        String json = status == 200 ? PROMETHEUS_SUCCESS_BODY
+                : "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid query\"}";
+        String body = json + " ".repeat(5 * 1024 * 1024 - json.length());
+        prometheusServer.expect(requestTo(PROMETHEUS_QUERY_URL))
+                .andRespond(withStatus(HttpStatus.valueOf(status)).contentType(MediaType.APPLICATION_JSON).body(body));
+
+        DataSourceTestResultVO result = settingsService.testDataSource(DataSourceTestDTO.builder()
+                .url(PROMETHEUS_BASE_URL).type("Prometheus").build());
+
+        assertThat(result.isSuccess()).isEqualTo(status == 200);
+        assertThat(result.getMessage()).isEqualTo(status == 200 ? "Connection successful"
+                : "Prometheus query failed (bad_data): invalid query");
+    }
+
+    @Test
+    void connectionShouldKeepTheReadTimeoutErrorTest() {
+        prometheusServer.expect(requestTo(PROMETHEUS_QUERY_URL))
+                .andRespond(withException(new SocketTimeoutException("timed out")));
+
+        DataSourceTestResultVO result = settingsService.testDataSource(DataSourceTestDTO.builder()
+                .url(PROMETHEUS_BASE_URL).type("Prometheus").build());
+
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(result.getMessage()).isEqualTo("Prometheus connection timed out");
+    }
+
+    @Test
+    void dataSourceClientShouldKeepTimeoutsAndRedirectPolicyTest() {
+        RestClient.Builder builder = spy(RestClient.builder());
+        new SettingsService(settingsRepository, builder, new ObjectMapper(), operationAuditService);
+        org.mockito.ArgumentCaptor<ClientHttpRequestFactory> factory =
+                org.mockito.ArgumentCaptor.forClass(ClientHttpRequestFactory.class);
+        verify(builder).requestFactory(factory.capture());
+        HttpURLConnection connection = mock(HttpURLConnection.class);
+
+        ReflectionTestUtils.invokeMethod(factory.getValue(), "prepareConnection", connection, "GET");
+
+        verify(connection).setConnectTimeout(3000);
+        verify(connection).setReadTimeout(5000);
+        verify(connection).setInstanceFollowRedirects(false);
     }
 
     @Test
@@ -542,6 +743,26 @@ class SettingsServiceTest {
         DataSourceTestResultVO result = settingsService.testDataSource(request);
 
         assertThat(result.isSuccess()).isTrue();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"op\u00e9rator, p\u00e4ssword", "\u7528\u6237, \u5bc6\u7801", "studio, secret\ud83d\udd12"})
+    void connectionShouldEncodeBasicCredentialsAsUtf8Test(String username, String password) {
+        String expectedAuthorization = "Basic " + Base64.getEncoder()
+                .encodeToString((username + ":" + password).getBytes(StandardCharsets.UTF_8));
+        prometheusServer.expect(requestTo(PROMETHEUS_QUERY_URL))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header(HttpHeaders.AUTHORIZATION, expectedAuthorization))
+                .andRespond(withSuccess(PROMETHEUS_SUCCESS_BODY, MediaType.APPLICATION_JSON));
+        DataSourceTestDTO request = DataSourceTestDTO.builder()
+                .url(PROMETHEUS_BASE_URL)
+                .type("Prometheus")
+                .auth("Basic Auth")
+                .username(username)
+                .password(password)
+                .build();
+
+        assertThat(settingsService.testDataSource(request).isSuccess()).isTrue();
     }
 
     @Test
