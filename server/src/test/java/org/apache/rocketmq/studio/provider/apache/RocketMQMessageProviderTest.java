@@ -1072,7 +1072,7 @@ class RocketMQMessageProviderTest {
         assertThat(record.getNodes()).hasSize(1);
         TraceNodeVO produce = record.getNodes().getFirst();
         assertThat(produce.getTitle()).isEqualTo("produce");
-        assertThat(produce.getStatus()).isEqualTo(success ? "finish" : "failed");
+        assertThat(produce.getStatus()).isEqualTo(success ? "finish" : "error");
         assertThat(produce.getTimestamp()).isEqualTo(1000L);
         assertThat(produce.getCostTime()).isEqualTo(50L);
         assertThat(produce.getDescription()).isEqualTo("producer=prod-group, storeHost=broker:10911");
@@ -1133,6 +1133,41 @@ class RocketMQMessageProviderTest {
         assertThat(record.getConsumerStatus().get(0).getGroup()).isEqualTo("cons-group");
         assertThat(record.getConsumerStatus().get(0).getDeliveryStatus())
                 .isEqualTo(DeliveryStatus.success);
+    }
+
+    @Test
+    void getMessageTraceParsesFailedProduceAsErrorTest() throws Exception {
+        String pub = traceContext("Pub", "1000", "cn", "prod-group", "TopicA", "msg-123",
+                "tag1", "key1", "broker:10911", "15", "50", "0", "offset-1", "false");
+        MessageExt traceMessage = new MessageExt();
+        traceMessage.setBody(traceBody(pub).getBytes(StandardCharsets.UTF_8));
+        QueryResult queryResult = new QueryResult(0L, List.of(traceMessage));
+        when(adminExt.queryMessage(anyString(), anyString(), anyInt(), anyLong(), anyLong()))
+                .thenReturn(queryResult);
+
+        TraceRecordVO record = provider.getMessageTrace("instance-a", "msg-123", "orders");
+
+        assertThat(record.getNodes()).hasSize(1);
+        assertThat(record.getNodes().get(0).getStatus()).isEqualTo("error");
+    }
+
+    @Test
+    void getMessageTraceParsesFailedConsumeAsErrorTest() throws Exception {
+        String subAfter = traceContext("SubAfter", "req-1", "msg-123", "20", "false", "key1",
+                "3", "3000", "cons-group");
+        MessageExt traceMessage = new MessageExt();
+        traceMessage.setBody(traceBody(subAfter).getBytes(StandardCharsets.UTF_8));
+        when(adminExt.queryMessage(anyString(), anyString(), anyInt(), anyLong(), anyLong()))
+                .thenReturn(new QueryResult(0L, List.of(traceMessage)));
+
+        TraceRecordVO record = provider.getMessageTrace("instance-a", "msg-123", "orders");
+
+        assertThat(record.getNodes()).hasSize(1);
+        assertThat(record.getNodes().get(0).getTitle()).isEqualTo("consume");
+        assertThat(record.getNodes().get(0).getStatus()).isEqualTo("error");
+        assertThat(record.getConsumerStatus()).hasSize(1);
+        assertThat(record.getConsumerStatus().get(0).getDeliveryStatus())
+                .isEqualTo(DeliveryStatus.failed);
     }
 
     @Test
@@ -1321,7 +1356,7 @@ class RocketMQMessageProviderTest {
         TraceNodeVO recall = record.getNodes().get(0);
         assertThat(recall.getTitle()).isEqualTo("recall");
         assertThat(recall.getTimestamp()).isEqualTo(2500L);
-        assertThat(recall.getStatus()).isEqualTo("failed");
+        assertThat(recall.getStatus()).isEqualTo("error");
         assertThat(recall.getCostTime()).isZero();
         assertThat(recall.getDescription()).contains("producer-group").contains("TopicA");
         assertThat(record.getConsumerStatus()).isEmpty();
