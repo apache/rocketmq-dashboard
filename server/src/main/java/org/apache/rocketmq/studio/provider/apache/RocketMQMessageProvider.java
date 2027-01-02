@@ -432,8 +432,13 @@ public class RocketMQMessageProvider implements MessageProvider {
                         consecutiveIllegalOffsets = 0;
                         continue;
                     }
-                    if (pullResult.getPullStatus() != PullStatus.FOUND
-                            || pullResult.getMsgFoundList() == null) {
+                    if (pullResult.getPullStatus() == null
+                            || pullResult.getPullStatus() == PullStatus.FOUND && pullResult.getMsgFoundList() == null) {
+                        // An advancing offset alone cannot certify the last batch if its payload is missing.
+                        mayBeTruncated = true;
+                        break;
+                    }
+                    if (pullResult.getPullStatus() != PullStatus.FOUND) {
                         break;
                     }
                     consecutiveIllegalOffsets = 0;
@@ -444,6 +449,10 @@ public class RocketMQMessageProvider implements MessageProvider {
                         }
                         if (!matchesTag(messageExt, tag)) {
                             continue;
+                        }
+                        // A completely scanned window can contain exactly resultLimit matches.
+                        if (newestMessages.size() >= resultLimit) {
+                            mayBeTruncated = true;
                         }
                         addTopicQueryCandidate(newestMessages, toRecordVO(messageExt, queue.getBrokerName()), resultLimit);
                     }
@@ -477,7 +486,7 @@ public class RocketMQMessageProvider implements MessageProvider {
                 .toList();
         // Mirrors queryByKey: once the newest-N budget is full, older candidates may have been
         // dropped, so the scan is not known to be exhaustive.
-        return mayBeTruncated || newestMessages.size() >= resultLimit
+        return mayBeTruncated
                 ? MessageQueryResult.truncated(result) : MessageQueryResult.complete(result);
     }
 
