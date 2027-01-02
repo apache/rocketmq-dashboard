@@ -420,6 +420,38 @@ describe('SystemAlertsPage', () => {
     );
   });
 
+  it('hides the previous alerts behind the loading card while a filtered reload is pending', async () => {
+    vi.mocked(listSystemAlertsPage).mockReset();
+    vi.mocked(listSystemAlertsPage)
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: 6,
+            level: 'WARNING',
+            title: 'Stale warning',
+            description: 'warning',
+            time: '2026-08-10 01:01',
+            acknowledged: false,
+          },
+        ],
+        total: 1,
+        page: 1,
+        size: 20,
+      })
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText('Stale warning');
+
+    const severeFilter = screen
+      .getByRole('radio', { name: /严重/ })
+      .closest('.ant-segmented-item') as HTMLElement;
+    await user.click(severeFilter);
+
+    await waitFor(() => expect(listSystemAlertsPage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByText('Stale warning')).not.toBeInTheDocument());
+  });
+
   it.each([
     { placeholder: '开始时间', key: 'from', absent: 'to' },
     { placeholder: '结束时间', key: 'to', absent: 'from' },
